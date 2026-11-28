@@ -1,6 +1,7 @@
 """Explicit test-only synthetic GitHub data; never performs network I/O."""
 import hashlib
 import json
+import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -18,15 +19,46 @@ STAMP = '2024-01-01T00:00:00Z'
 def guard(env):
     """Reject defaults/production and non-qualification database or broker targets."""
     db, redis = urlsplit(env.get('DATABASE_URL', '')), urlsplit(env.get('REDIS_URL', ''))
-    if not (env.get('APP_ENV') == 'test' and env.get('RP_PHASE1F_SYNTHETIC') == '1'
-            and env.get('RP_PHASE1F_PROJECT') == 'repopilot-p1b-pvrwr70k'
+    common = (env.get('APP_ENV') == 'test' and env.get('RP_PHASE1F_SYNTHETIC') == '1'
             and db.scheme == 'postgresql+psycopg' and db.hostname == 'postgres'
-            and db.path == '/repopilot_p1b' and redis.scheme == 'redis'
+            and redis.scheme == 'redis'
             and redis.hostname == 'redis' and redis.path == '/0'
             and env.get('INVESTIGATION_PROVIDER') == 'mock'
             and env.get('INVESTIGATION_REAL_ENABLED') == 'false'
-            and env.get('PATCH_LOCAL_MODEL_ENABLED') == 'false'):
+            and env.get('PATCH_LOCAL_MODEL_ENABLED') == 'false')
+    if common and env.get('RP_PHASE1F_PROJECT') == 'repopilot-p1b-pvrwr70k' and db.path == '/repopilot_p1b':
+        return
+    project = env.get('RP_PHASE1F_PROJECT', '')
+    match = re.fullmatch(r'repopilot-p2d-fs-([a-f0-9]{16})', project)
+    marker = env.get('RP_PHASE2D_MARKER', '')
+    if not (common and match and db.path == '/repopilot_p2d_fs_' + match.group(1)
+            and db.username == 'p2d_fixture' and db.password and not db.query and not db.fragment
+            and not redis.query and not redis.fragment and re.fullmatch(r'[a-f0-9]{64}', marker)
+            and env.get('INVESTIGATION_PAID_BACKGROUND_ENABLED') == 'false'
+            and env.get('INVESTIGATION_COUNT_EXTERNAL_ENABLED') == 'false'
+            and env.get('PATCH_PROPOSALS_ENABLED') == 'false'
+            and env.get('EMBEDDING_PROVIDER') == 'disabled'):
         raise RuntimeError('phase1f_fixture_environment_rejected')
+    # This separate opt-in target must identify the exact disposable DB and
+    # broker before either application process can use the synthetic client.
+    try:
+        import psycopg
+        from redis import Redis
+        with psycopg.connect(host=db.hostname, port=db.port or 5432, user=db.username,
+                             password=db.password, dbname=db.path[1:], connect_timeout=2) as conn:
+            row = conn.execute("SELECT current_database(), current_user, "
+                "shobj_description(oid, 'pg_database') FROM pg_database "
+                "WHERE datname=current_database()").fetchone()
+        if row != (db.path[1:], 'p2d_fixture', 'phase2d-fullstack:' + marker):
+            raise ValueError('database marker mismatch')
+        broker = Redis.from_url(env['REDIS_URL'], socket_connect_timeout=2, socket_timeout=2)
+        try:
+            if broker.get('phase2d:marker') != marker.encode('ascii'):
+                raise ValueError('broker marker mismatch')
+        finally:
+            broker.close()
+    except Exception:
+        raise RuntimeError('phase1f_fixture_environment_rejected') from None
 
 
 def require_local_http(host):

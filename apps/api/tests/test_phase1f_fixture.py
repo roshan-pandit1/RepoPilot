@@ -40,6 +40,56 @@ def test_guard_accepts_explicit_test_target():
     guard(valid_env())
 
 
+def phase2d_env():
+    env = valid_env()
+    env.update(RP_PHASE1F_PROJECT='repopilot-p2d-fs-0123456789abcdef',
+        DATABASE_URL='postgresql+psycopg://p2d_fixture:synthetic@postgres:5432/repopilot_p2d_fs_0123456789abcdef',
+        RP_PHASE2D_MARKER='a' * 64, INVESTIGATION_PAID_BACKGROUND_ENABLED='false',
+        INVESTIGATION_COUNT_EXTERNAL_ENABLED='false', PATCH_PROPOSALS_ENABLED='false',
+        EMBEDDING_PROVIDER='disabled')
+    return env
+
+
+@pytest.mark.parametrize('field,value', [
+    ('RP_PHASE2D_MARKER', 'invalid'), ('RP_PHASE1F_PROJECT', 'repopilot-local'),
+    ('DATABASE_URL', 'postgresql+psycopg://p2d_fixture:synthetic@postgres/repopilot'),
+    ('INVESTIGATION_PAID_BACKGROUND_ENABLED', 'true'), ('APP_ENV', 'production'),
+])
+def test_phase2d_guard_rejects_unsafe_targets_before_connecting(monkeypatch, field, value):
+    import psycopg
+    monkeypatch.setattr(psycopg, 'connect', lambda **_k: pytest.fail('unexpected database access'))
+    env = phase2d_env()
+    env[field] = value
+    with pytest.raises(RuntimeError, match='environment_rejected'):
+        guard(env)
+
+
+@pytest.mark.parametrize('database_ok,broker_ok', [(True, True), (False, True), (True, False)])
+def test_phase2d_guard_requires_matching_database_and_broker_markers(monkeypatch, database_ok, broker_ok):
+    import psycopg
+    from redis import Redis
+
+    class Connection:
+        def __enter__(self): return self
+        def __exit__(self, *_args): pass
+        def execute(self, _sql): return self
+        def fetchone(self):
+            return ('repopilot_p2d_fs_0123456789abcdef', 'p2d_fixture',
+                    'phase2d-fullstack:' + ('a' if database_ok else 'b') * 64)
+
+    class Broker:
+        def get(self, _key): return (b'a' if broker_ok else b'b') * 64
+        def close(self): pass
+
+    monkeypatch.setattr(psycopg, 'connect', lambda **_kwargs: Connection())
+    monkeypatch.setattr(Redis, 'from_url', lambda *_args, **_kwargs: Broker())
+    if database_ok and broker_ok:
+        guard(phase2d_env())
+    else:
+        with pytest.raises(RuntimeError, match='environment_rejected'):
+            guard(phase2d_env())
+
+
 def test_source_pipeline_uses_fixture_without_network(monkeypatch):
     import socket
     def reject(*args, **kwargs):

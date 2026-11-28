@@ -29,10 +29,10 @@ dbname = "repopilot_p17_" + secrets.token_hex(8)
 queue = "p17_race_" + secrets.token_hex(16)
 pg = "/opt/homebrew/opt/postgresql@16/bin/"
 redisbin = "/Users/roshan/Library/Application Support/RepoPilot/toolchains/redis-p14/redis-7.4.11/src/redis-server"
-node = "/Users/roshan/Library/Application Support/RepoPilot/toolchains/p6/node-v24.18.0-darwin-arm64/bin"
+node = os.environ.get("RP_E2E_NODE_BIN", "/Users/roshan/Library/Application Support/RepoPilot/toolchains/p6/node-v24.18.0-darwin-arm64/bin")
 api = pathlib.Path(__file__).resolve().parents[1]
 web = api.parent / "web"
-py = str(api / ".venv/bin/python")
+py = os.environ.get("RP_E2E_PYTHON", str(api / ".venv/bin/python"))
 
 
 def port():
@@ -294,7 +294,6 @@ try:
         webcopy,
         ignore=shutil.ignore_patterns("node_modules", ".next", "*.tsbuildinfo", ".env*"),
     )
-    os.symlink(web / "node_modules", webcopy / "node_modules")
     nenv = {
         "PATH": node + ":" + os.defpath,
         "HOME": str(root),
@@ -302,10 +301,15 @@ try:
         "APP_ENV": "test",
         "NEXT_TELEMETRY_DISABLED": "1",
     }
+    # Install only the locked RepoPilot frontend dependencies in the disposable
+    # copy; never rely on another checkout's node_modules symlink.
+    subprocess.run([node + "/npm", "ci", "--no-audit", "--no-fund"],
+                   cwd=webcopy, env=nenv, check=True, timeout=180,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     nextp = launch(
         [
             node + "/node",
-            str(web / "node_modules/next/dist/bin/next"),
+            str(webcopy / "node_modules/next/dist/bin/next"),
             "dev",
             "--webpack",
             "-H",
@@ -420,9 +424,15 @@ finally:
             stdout=subprocess.DEVNULL,
             check=True,
         )
-    shutil.rmtree(root)
+    if os.environ.get("RP_E2E_KEEP_ARTIFACTS") == "1":
+        print("private test artifacts retained at", root, flush=True)
+    else:
+        shutil.rmtree(root)
     for value in (pgport, rport, apiport, webport):
         with socket.socket() as probe:
             probe.settimeout(0.25)
             assert probe.connect_ex(("127.0.0.1", value)) != 0, "temporary listener still active"
-    print("owned services and test credentials removed; test ports closed", flush=True)
+    if os.environ.get("RP_E2E_KEEP_ARTIFACTS") == "1":
+        print("owned services stopped; private synthetic credentials retained; test ports closed", flush=True)
+    else:
+        print("owned services and test credentials removed; test ports closed", flush=True)
