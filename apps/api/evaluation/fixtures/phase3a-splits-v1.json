@@ -1,0 +1,38 @@
+{
+  "version": "phase3a-splits-v1",
+  "dataset_id": "phase3a-existing-authored-development-v1",
+  "development": {
+    "case_ids": [
+      "signature_exact",
+      "signature_natural",
+      "oauth_callback",
+      "installation_enrollment",
+      "repository_access",
+      "repository_sync",
+      "index_incomplete_tree",
+      "index_lease",
+      "python_chunking",
+      "embedding_cache",
+      "embedding_idempotence",
+      "celery_redelivery",
+      "snapshot_publication",
+      "citation_boundaries",
+      "report_grounding",
+      "snapshot_unavailable",
+      "insufficient_details",
+      "unreviewed_negative",
+      "malicious_prompt"
+    ],
+    "manifest": "phase3a-development-v1.json",
+    "sha256": "848b40ccc78e8321f081690956f0249651d78a7ca1300d0c62560a1b1d9f4a00"
+  },
+  "validation": {
+    "case_ids": [],
+    "status": "empty-pending-independent-corpus-and-labels"
+  },
+  "holdout": {
+    "case_ids": [],
+    "status": "empty-pending-independent-corpus-and-labels"
+  },
+  "split_policy": "Existing fixture cases remain development; future validation and holdout must be independently reviewed, family-disjoint and frozen before scoring."
+}
