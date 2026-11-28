@@ -5,11 +5,15 @@ export function validRepository(value: string) {
   return /^\d{1,19}$/.test(value) && BigInt(value) > BigInt(0) && BigInt(value) < BigInt("9223372036854775808");
 }
 
-export async function forwardInvestigation(request: NextRequest, path: string, body?: string) {
+export async function forwardInvestigation(request: NextRequest, path: string, body?: string, forwardIdentity = false) {
   const headers: Record<string, string> = {};
   for (const name of ["cookie", "origin", "x-csrf-token"]) {
     const value = request.headers.get(name);
     if (value) headers[name] = value;
+  }
+  if (forwardIdentity) {
+    const identity = request.headers.get("idempotency-key");
+    if (identity !== null) headers["idempotency-key"] = identity;
   }
   if (body !== undefined) headers["content-type"] = "application/json";
   if (request.method === "POST" && !headers["x-csrf-token"] && headers.cookie) {

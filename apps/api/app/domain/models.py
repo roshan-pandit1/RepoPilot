@@ -429,6 +429,24 @@ class InvestigationJob(Base):
     )
 
 
+class InvestigationRequest(Base):
+    """Durable identities for logical submissions, including aliases of active jobs."""
+    __tablename__ = "investigation_requests"
+    tenant_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    request_key: Mapped[str] = mapped_column(String(36), primary_key=True)
+    repository_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    job_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    payload_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, nullable=False)
+    __table_args__ = (
+        ForeignKeyConstraint(["job_id", "repository_id", "tenant_id"],
+                             ["investigation_jobs.id", "investigation_jobs.repository_id", "investigation_jobs.tenant_id"],
+                             name="fk_investigation_request_job_owner"),
+        CheckConstraint("length(request_key) = 36 AND length(payload_sha256) = 64", name="ck_investigation_request_identity"),
+    )
+
+
 class InvestigationIssueOrigin(Base):
     """Separately verified direct public parent issue for one investigation."""
     __tablename__ = "investigation_issue_origins"

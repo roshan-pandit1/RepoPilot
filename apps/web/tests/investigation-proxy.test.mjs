@@ -230,3 +230,22 @@ test("PR review proxy limits routes and forwards authenticated actions safely", 
   assert.equal((await route.GET(new Request("http://web/?token=private"), ctx([]))).status, 422);
   assert.equal(calls.length, 2);
 });
+
+
+test("submission forwards the request identity without exposing it on status reads", async () => {
+  const calls = []; const r = routes(async (url, options) => { calls.push({ url, options }); return Response.json({ status: "queued" }, { status: 202 }); });
+  const key = "11111111-1111-4111-8111-111111111111";
+  const headers = { "Idempotency-Key": key, cookie: "rp_session=fixture; rp_csrf=csrf", origin: "http://web" };
+  assert.equal((await r.submit.POST(new Request("http://web", { method: "POST", headers }), { params: Promise.resolve({ repository: "902", issue: "5" }) })).status, 202);
+  assert.equal(calls[0].options.headers["idempotency-key"], key);
+  await r.status.GET(new Request("http://web", { headers }), { params: Promise.resolve({ repository: "902", job: key }) });
+  assert.equal(calls[1].options.headers["idempotency-key"], undefined);
+});
+
+
+test("an explicitly empty request identity is forwarded for rejection, not downgraded to legacy", async () => {
+  const calls = []; const r = routes(async (url, options) => { calls.push({ url, options }); return Response.json({ detail: "invalid" }, { status: 422 }); });
+  const result = await r.submit.POST(new Request("http://web", { method: "POST", headers: { "Idempotency-Key": "" } }),
+    { params: Promise.resolve({ repository: "902", issue: "5" }) });
+  assert.equal(result.status, 422); assert.equal(calls[0].options.headers["idempotency-key"], "");
+});

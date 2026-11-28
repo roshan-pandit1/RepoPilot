@@ -7,5 +7,5 @@ export async function POST(request: NextRequest, context: { params: Promise<{ re
       BigInt(issue) >= BigInt("2147483648")) {
     return Response.json({ detail: "Invalid request" }, { status: 422, headers: { "Cache-Control": "no-store" } });
   }
-  return forwardInvestigation(request, `/v1/repositories/${repository}/issues/${issue}/investigations`);
+  return forwardInvestigation(request, `/v1/repositories/${repository}/issues/${issue}/investigations`, undefined, true);
 }

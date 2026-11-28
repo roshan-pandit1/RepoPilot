@@ -318,6 +318,7 @@ export function InvestigationWorkspace({ repository, selectedIssue }: { reposito
       <button className="button" disabled={view.busy === "issue"}>{view.busy === "issue" ? "Loading…" : "Load issue"}</button>
     </form>
     {view.error && <p role="alert" className="mt-4 rounded-lg bg-red-950/45 p-3 text-sm text-red-300">{view.error}</p>}
+    {view.error.startsWith("This request conflicts") && <button type="button" className="button mt-2" onClick={() => controller.current?.discardPendingRequest(issue)}>Discard saved retry</button>}
     {view.acceptedJobId && !view.job && <p className="mt-3 break-all text-xs text-muted">Investigation job ID: <code>{view.acceptedJobId}</code>. Load the issue and open this ID to check its status.</p>}
     {view.notice && <p role="status" className="mt-4 rounded-lg bg-amber-950/45 p-3 text-sm text-amber-200">{view.notice}</p>}
     {view.busy === "job" && <p role="status" className="mt-4 text-sm text-muted">Loading investigation status…</p>}
@@ -333,6 +334,7 @@ export function InvestigationWorkspace({ repository, selectedIssue }: { reposito
             className="mt-1 block w-80 max-w-full rounded-lg border border-edge-strong px-3 py-2 font-mono text-xs" placeholder="Job UUID" /></label>
           <button className="button" disabled={!!view.busy}>Open job</button></form></details>
       {view.job && <><InvestigationStatus job={view.job} repository={repository} />
+        {["completed", "failed", "cancelled"].includes(view.job.status) && <button type="button" className="button" disabled={!!view.busy} onClick={() => { void controller.current?.loadIssue(issue); }}>Prepare another investigation</button>}
         {(view.job.status !== "completed" || view.job.operation === "mock_orchestration") && <button className="button" onClick={() => { void controller.current?.refreshJob(); }}>Refresh status</button>}
         {view.job.status === "completed" && view.job.operation === "code_evidence" && view.job.retrieval_status !== "snapshot_unavailable" && <>
           {view.evidence ? <EvidenceView evidence={view.evidence} repository={repository} /> : <button className="button" onClick={() => { void controller.current?.refreshResults(); }}>Refresh evidence and report</button>}

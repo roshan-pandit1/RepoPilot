@@ -251,11 +251,11 @@ export class InvestigationController {
     const id = this.timer.setTimeout(() => { this.timers.delete(id); this.scheduled = null; callback(); }, ms);
     this.scheduled = id; this.timers.add(id);
   }
-  private async request(url: string, method = "GET"): Promise<unknown> {
+  private async request(url: string, method = "GET", headers?: Record<string, string>): Promise<unknown> {
     const controller = new AbortController(); this.controllers.add(controller);
     const timeout = this.timer.setTimeout(() => controller.abort(), 20000);
     try {
-      const response = await this.fetcher(url, { method, cache: "no-store", signal: controller.signal });
+      const response = await this.fetcher(url, { method, cache: "no-store", signal: controller.signal, ...(headers ? { headers } : {}) });
       if (!response.ok) throw new RequestFailure(response.status);
       return await response.json();
     } finally { this.timer.clearTimeout(timeout); this.controllers.delete(controller); }
@@ -280,17 +280,42 @@ export class InvestigationController {
       if (epoch === this.epoch) this.update({ context, busy: "", error: "" });
     } catch (error) { this.failed(error, epoch); }
   }
+  discardPendingRequest(rawIssue: string) {
+    const issue = issueNumber(rawIssue);
+    if (!issue) return;
+    try {
+      globalThis.sessionStorage.removeItem(`repopilot:investigation-request:v1:${this.repo.id}:${issue}`);
+      this.update({ error: "", notice: "Saved retry discarded. A new investigation may duplicate an earlier request." });
+    } catch { this.update({ error: "Unable to update saved retry state." }); }
+  }
   async submit() {
     const context = this.state.context;
     if (!context || this.submitting || this.state.job) return;
+    const storageKey = `repopilot:investigation-request:v1:${this.repo.id}:${context.number}`;
+    let requestKey: string;
+    try {
+      const saved = globalThis.sessionStorage.getItem(storageKey);
+      if (saved && !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(saved)) throw new Error();
+      requestKey = saved ?? globalThis.crypto.randomUUID();
+      globalThis.sessionStorage.setItem(storageKey, requestKey);
+    } catch {
+      this.update({ error: "Unable to safely retain this request. Enable session storage and try again." });
+      return;
+    }
     this.submitting = true; const epoch = this.epoch; this.update({ busy: "submit", error: "" });
     try {
-      const value = await this.request(`/api/investigations/${this.repo.id}/issues/${context.number}`, "POST");
+      const value = await this.request(`/api/investigations/${this.repo.id}/issues/${context.number}`, "POST",
+        { "Idempotency-Key": requestKey });
       if (!object(value) || !validId(value.job_id) || !text(value.status, 20) || !states.has(value.status)) throw new Error("Invalid submission response.");
-      if (epoch === this.epoch) { this.update({ busy: "job", acceptedJobId: value.job_id }); this.jobPolls = 0; await this.loadJob(value.job_id, epoch); }
+      if (epoch === this.epoch) {
+        try { if (globalThis.sessionStorage.getItem(storageKey) === requestKey) globalThis.sessionStorage.removeItem(storageKey); } catch { /* A stale key safely replays this job. */ }
+        this.update({ busy: "job", acceptedJobId: value.job_id }); this.jobPolls = 0; await this.loadJob(value.job_id, epoch);
+      }
     } catch (error) {
-      if (epoch === this.epoch && !(error instanceof RequestFailure && [401, 403, 404, 409, 422].includes(error.status))) {
-        this.cancel(); this.update({ ...initial(), error: "Submission may have reached the server. Check for an existing job before retrying." });
+      if (epoch === this.epoch && error instanceof RequestFailure && error.status === 409) {
+        this.cancel(); this.update({ ...initial(), error: "This request conflicts with current issue or snapshot state. Check history before discarding its saved retry." });
+      } else if (epoch === this.epoch && !(error instanceof RequestFailure && [401, 403, 404, 422].includes(error.status))) {
+        this.cancel(); this.update({ ...initial(), error: "Submission may have reached the server. Load this issue and retry to resume the same request." });
       } else this.failed(error, epoch);
     }
     finally { if (epoch === this.epoch) this.submitting = false; }

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { webcrypto } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,7 +16,11 @@ function load(file, dependencies = {}) {
   const code = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS,
     target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX } }).outputText;
   const mod = { exports: {} };
+  const stored = new Map();
+  const sessionStorage = { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value),
+    removeItem: key => stored.delete(key), clear: () => stored.clear() };
   const context = vm.createContext({ module: mod, exports: mod.exports, URL, AbortController, setTimeout, clearTimeout,
+    crypto: webcrypto, sessionStorage,
     require: name => name === "react" ? React : name === "react/jsx-runtime" ? jsxRuntime :
       name in dependencies ? dependencies[name] : (() => { throw new Error(name); })() });
   new vm.Script(code, { filename: file }).runInContext(context);
@@ -175,7 +180,7 @@ test("submission is explicit, single-flight and polls only until terminal status
   const api = backend({ statuses: ["queued", "running", "completed"] }); const timer = new FakeClock();
   let release; let posts = 0;
   const fetch = async (url, options) => {
-    if (options.method === "POST") { posts++; assert.equal(options.headers, undefined);
+    if (options.method === "POST") { posts++; assert.match(options.headers["Idempotency-Key"], /^[0-9a-f-]{36}$/);
       await new Promise(resolve => { release = resolve; }); }
     return api.fetch(url, options);
   };
@@ -194,7 +199,7 @@ test("browser submission does not read or attach authentication cookies", async 
   const api = backend(); const c = new InvestigationController(repository, api.fetch, new FakeClock());
   await c.loadIssue("5"); await c.submit();
   const post = api.calls.find(call => call.method === "POST");
-  assert.ok(post); assert.equal(post.headers, undefined);
+  assert.ok(post); assert.deepEqual(Object.keys(post.headers), ["Idempotency-Key"]);
   c.dispose();
 });
 
@@ -530,4 +535,22 @@ test("history rejects forged upstream URLs", () => {
     updated_at: "2026-01-01T00:00:00Z", attempts: 1, evidence_count: 1, report_status: null, operation: "code_evidence" };
   assert.equal(views.parseHistory({ items: [{ ...base, issue_origin: origin }], next_offset: null }).items.length, 1);
   assert.throws(() => views.parseHistory({ items: [{ ...base, issue_origin: { ...origin, url: "https://evil.test/issue" } }], next_offset: null }));
+});
+
+
+test("lost response reuses saved request identity after controller recreation; success clears it", async () => {
+  const api = backend(); const seen = []; let lost = true;
+  const fetch = async (url, options) => {
+    if (options.method === "POST") {
+      seen.push(options.headers["Idempotency-Key"]);
+      if (lost) { lost = false; throw new TypeError("simulated lost response"); }
+    }
+    return api.fetch(url, options);
+  };
+  let c = new InvestigationController(repository, fetch, new FakeClock());
+  await c.loadIssue("5"); await c.submit(); assert.match(c.state.error, /retry to resume the same request/); c.dispose();
+  c = new InvestigationController(repository, fetch, new FakeClock());
+  await c.loadIssue("5"); await c.submit(); assert.equal(seen[0], seen[1]); c.dispose();
+  c = new InvestigationController(repository, fetch, new FakeClock());
+  await c.loadIssue("5"); await c.submit(); assert.notEqual(seen[1], seen[2]); c.dispose();
 });
