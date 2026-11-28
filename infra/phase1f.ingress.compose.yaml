@@ -1,0 +1,5 @@
+services:
+  web:
+    networks: !override [phase1f, phase1f_ingress]
+networks:
+  phase1f_ingress: {}

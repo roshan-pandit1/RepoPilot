@@ -1,0 +1,5 @@
+tree cf4968271adf292a4d5b83c1f8e5f8308170f3f5
+author RepoPilot Fixture <fixture@example.invalid> 1704067200 +0000
+committer RepoPilot Fixture <fixture@example.invalid> 1704067200 +0000
+
+Synthetic investigation fixture
