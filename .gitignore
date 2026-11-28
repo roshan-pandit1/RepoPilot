@@ -1,6 +1,16 @@
 .env
 .env.*
 !.env.example
+# Local credentials and database exports must be kept outside source control.
+*.pem
+*.key
+*.p12
+*.pfx
+*.kdbx
+*.dump
+*.pgdump
+*.backup
+*.sql.gz
 .venv/
 __pycache__/
 *.pyc
