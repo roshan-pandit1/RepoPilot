@@ -117,9 +117,12 @@ def test_import_alignment_and_async_methods():
 
 def test_analysis_process_returns_result_or_stops_on_deadline():
     evidence = [item('def run():\n    pass\n')]
+    assert code_intelligence.PROCESS_TIMEOUT == 2.0
     assert run_bounded('function run fails', '', evidence)['findings']
     with pytest.raises(AnalysisTimeout):
         run_bounded('function run fails', '', evidence, timeout=0.000001)
+    with pytest.raises(ValueError, match='invalid_analysis_timeout'):
+        run_bounded('function run fails', '', evidence, timeout=2.000001)
 
 
 def test_empty_and_unparseable_evidence_abstain_in_child():
@@ -146,11 +149,15 @@ def test_running_child_is_terminated_on_deadline_and_reaped(monkeypatch):
     ctx = multiprocessing.get_context('spawn')
     ready, never = ctx.Event(), ctx.Event()
     monkeypatch.setattr(code_intelligence, '_analysis_child', _blocked_child)
+    # This test must first observe a running child before testing termination.
+    # Give the spawned interpreter a separate startup margin under loaded CI;
+    # the production default and its timeout checks are exercised separately.
+    monkeypatch.setattr(code_intelligence, 'PROCESS_TIMEOUT', 8.0)
     with ThreadPoolExecutor(max_workers=1) as executor:
-        future = executor.submit(run_bounded, 'Issue', '', [{'ready': ready, 'never': never}])
-        assert ready.wait(1.5), 'analysis child failed to start'
+        future = executor.submit(run_bounded, 'Issue', '', [{'ready': ready, 'never': never}], timeout=6.0)
+        assert ready.wait(4.5), 'analysis child failed to start'
         with pytest.raises(AnalysisTimeout):
-            future.result(timeout=4)
+            future.result(timeout=8)
     assert {child.pid for child in multiprocessing.active_children()} <= before
 
 

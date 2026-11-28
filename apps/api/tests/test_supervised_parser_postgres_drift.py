@@ -8,6 +8,8 @@ import sys
 from uuid import uuid4
 
 import pytest
+from alembic.config import Config
+from alembic.script import ScriptDirectory
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.schema import CreateSchema, DropSchema
@@ -51,7 +53,11 @@ def test_supervised_integration_postgres_upgrade_and_schema_drift():
         assert upgrade.returncode == 0, f"disposable Alembic upgrade failed: exit {upgrade.returncode}"
         current = subprocess.run([sys.executable, "-m", "alembic", "current"], cwd=api, env=env,
                                  capture_output=True, text=True, timeout=60, check=False)
-        assert current.returncode == 0 and "0018" in current.stdout
+        config = Config(str(api / "alembic.ini"))
+        config.set_main_option("script_location", str(api / "alembic"))
+        heads = ScriptDirectory.from_config(config).get_heads()
+        assert len(heads) == 1
+        assert current.returncode == 0 and current.stdout.split()[0] == heads[0]
         check = subprocess.run([sys.executable, "-m", "alembic", "check"], cwd=api, env=env,
                                capture_output=True, text=True, timeout=120, check=False)
         assert check.returncode == 0, f"disposable Alembic drift check failed: exit {check.returncode}; {check.stdout[-2000:]}"
