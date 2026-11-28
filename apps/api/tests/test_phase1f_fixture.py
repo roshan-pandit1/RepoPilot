@@ -149,3 +149,13 @@ def test_production_bootstrap_import_rejected_in_subprocess():
                             env=env, capture_output=True, timeout=5)
     assert result.returncode != 0
     assert b'phase1f_fixture_environment_rejected' in result.stderr
+
+
+def test_production_index_checkpoint_import_is_rejected():
+    import subprocess
+    import sys
+    env = dict(os.environ, APP_ENV='production', RP_PHASE1F_SYNTHETIC='1', RP_PHASE2D_PAUSE_INDEX='1')
+    result = subprocess.run([sys.executable, '-c', 'import evaluation.phase2d_index_worker'],
+                            env=env, capture_output=True, timeout=5)
+    assert result.returncode != 0
+    assert b'phase1f_fixture_environment_rejected' in result.stderr
