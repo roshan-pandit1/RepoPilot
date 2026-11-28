@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from importlib import import_module, metadata
 from pathlib import PurePosixPath
 from time import monotonic
+import warnings
 
 from app.modules.ingestion.code_selection import incompatible_line_endings
 
@@ -131,12 +132,20 @@ def analyze_source(path: str, source: str, *, max_bytes: int = 100_000,
     raw = source.encode("utf-8")
     deadline = monotonic() + timeout_seconds
     try:
-        tree = parser.parse(lambda offset, _point: raw[offset:offset + 8192],
-                            progress_callback=lambda *_: monotonic() >= deadline)
+        # tree-sitter 0.25.2 can crash in native code when its read callback and
+        # progress callback are combined on Linux/arm64. Parse bounded bytes
+        # directly and retain the parser's native deadline instead. The native
+        # timeout property is deprecated upstream, so keep the pinned version and
+        # exercise both the deadline and the crash regression before changing it.
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="Use the progress_callback in parse\\(\\)",
+                                    category=DeprecationWarning)
+            parser.timeout_micros = max(1, int(timeout_seconds * 1_000_000))
+        tree = parser.parse(raw)
         if tree is None:
             return SyntaxAnalysis(language.name, version, (), (), "parse_timeout")
         root = tree.root_node
-    except (ValueError, RuntimeError, MemoryError):
+    except (AttributeError, OverflowError, ValueError, RuntimeError, MemoryError):
         return SyntaxAnalysis(language.name, version, (), (),
                               "parse_timeout" if monotonic() >= deadline else "parser_error")
     if root.has_error:
