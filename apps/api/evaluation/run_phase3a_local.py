@@ -27,6 +27,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--artifact-parent', type=Path, required=True)
     parser.add_argument('--postgres-bin', type=Path, required=True)
+    parser.add_argument('--experimental-phase3b', action='store_true',
+                        help='capture paired development variants instead of the Phase 3A baseline')
     args = parser.parse_args()
     if sys.platform != 'darwin' or not Path('/usr/bin/sandbox-exec').is_file():
         raise SystemExit('This capture requires the verified macOS network restriction.')
@@ -88,14 +90,17 @@ def main():
         profile = ('(version 1)(allow default)(deny network-outbound)'
                    f'(allow network-outbound (remote ip "localhost:{port}"))')
         with (root / 'pytest.log').open('x', encoding='utf-8') as output:
+            test_file = ('tests/test_phase3b_capture_pg.py' if args.experimental_phase3b
+                         else 'tests/test_phase3a_capture_pg.py')
             result = subprocess.run(['/usr/bin/sandbox-exec', '-p', profile, sys.executable, '-m', 'pytest',
-                '-q', '-p', 'no:cacheprovider', 'tests/test_phase3a_capture_pg.py'], env=env, cwd=API,
+                '-q', '-p', 'no:cacheprovider', test_file], env=env, cwd=API,
                 stdout=output, stderr=subprocess.STDOUT, timeout=900, check=False)
         if result.returncode:
             raise SystemExit(f'Capture failed; inspect private log {root / "pytest.log"}')
-        subprocess.run(['/usr/bin/sandbox-exec', '-p', profile, sys.executable, '-m',
-                        'evaluation.phase3a_report', str(root / 'ranked-output.json'),
-                        str(root / 'baseline-report.json')], env=env, cwd=API, check=True, timeout=30)
+        if not args.experimental_phase3b:
+            subprocess.run(['/usr/bin/sandbox-exec', '-p', profile, sys.executable, '-m',
+                            'evaluation.phase3a_report', str(root / 'ranked-output.json'),
+                            str(root / 'baseline-report.json')], env=env, cwd=API, check=True, timeout=30)
         print('Capture completed against a new marked database; no external network permitted.')
     finally:
         if started:
