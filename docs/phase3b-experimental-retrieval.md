@@ -130,3 +130,16 @@ are unchanged. The strongest development variant is retained for experimentation
 none is production-qualified. Semantic options, their locally documented but unverified
 licensing and unmeasured storage/compute trade-offs are in
 [semantic preparation](phase3b-semantic-preparation.md).
+
+## Regression evidence
+
+The affected host selection passed **129 tests**, with **3 skips**: two opt-in capture
+tests and one PostgreSQL-only retrieval test. The committed paired capture ran separately
+against a real new PostgreSQL instance and passed **1 test**, including the scoped
+negative checks. A second dedicated PostgreSQL selection passed **8 tests**, including
+the seven fusion/context tests and the previously skipped PostgreSQL retrieval test.
+These selections overlap and must not be added as independent totals. Ruff and
+`git diff --check` passed. The first host selection had three setup errors because the
+host environment lacked the pinned Tree-sitter modules; the rerun used the already
+retained lock-verified local parser wheels and passed. One existing pytest `cache_dir`
+configuration warning remains. No full backend suite was rerun in this phase.
