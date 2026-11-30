@@ -29,6 +29,14 @@ def provenance():
             'representation_contract': 'a' * 64}}
 
 
+def test_v2_accepts_existing_local_onnx_version_contract():
+    value = provenance()
+    value['embedding']['provider'] = 'local-onnx'
+    value['embedding']['version'] = 'a' * 40 + ':' + 'b' * 24
+    assert validated_provenance(value, method='fused', algorithm=value['algorithm'])['embedding']['version'] == (
+        'a' * 40 + ':' + 'b' * 24)
+
+
 @pytest.fixture
 def completed(client, factory, github_auth, monkeypatch):  # noqa: F811
     _, chunk_id = context(client, factory, github_auth)

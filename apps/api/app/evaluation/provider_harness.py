@@ -25,7 +25,7 @@ DATASET_HASH = '416cbf9e46b9399cf78d118f581a882d16cf512da439d352d3af29674c447bf6
 CASE_ID = 'signature_exact'
 REPOSITORY = 'roshan-pandit1/RepoPilot'
 EXPECTED_PATH = 'apps/api/app/modules/github/security.py'
-SUPPORTED_REVISIONS = frozenset(('0010', '0011', '0012', '0013', '0014', '0015', '0016', '0017', '0018', '0019', '0020'))
+SUPPORTED_REVISIONS = frozenset(('0010', '0011', '0012', '0013', '0014', '0015', '0016', '0017', '0018', '0019', '0020', '0024'))
 
 
 def require(condition, reason):

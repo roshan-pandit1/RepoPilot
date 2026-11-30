@@ -35,7 +35,7 @@ class EmbeddingIdentity(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
     provider: str = Field(min_length=1, max_length=100, pattern=r'^[A-Za-z0-9][A-Za-z0-9._/-]*$')
     model: str = Field(min_length=1, max_length=150, pattern=r'^[A-Za-z0-9][A-Za-z0-9._/-]*$')
-    version: str = Field(min_length=1, max_length=100, pattern=r'^[A-Za-z0-9][A-Za-z0-9._/-]*$')
+    version: str = Field(min_length=1, max_length=100, pattern=r'^[A-Za-z0-9][A-Za-z0-9._/:-]*$')
     revision: str = Field(min_length=1, max_length=100, pattern=r'^[A-Za-z0-9][A-Za-z0-9._/-]*$')
     dimensions: int = Field(ge=1, le=2000)
     normalization: Literal['l2', 'none']
