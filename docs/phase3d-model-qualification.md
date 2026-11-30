@@ -1,8 +1,10 @@
 # Phase 3D: model qualification and proposed execution
 
-Status: **model acquisition and repository-source inference await separate
-approval**. No actual semantic quality, model latency, throughput, memory or
-cost was measured. The production retrieval default remains `terms-v2`; the
+This was the pre-approval proposal. The user subsequently approved its exact
+model and source scope, and the local experiment was completed; see the
+[approved experiment results](phase3d-approved-minilm-results.md). Those
+development results do not constitute independent semantic accuracy. The
+production retrieval default remains `terms-v2`; the
 evidence-v2 production writer remains disabled. The 19 existing cases are
 development data, with zero independent labels, validation cases or holdout
 cases. The original Phase 3A promotion criteria remain unchanged.
