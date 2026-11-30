@@ -119,3 +119,26 @@ must stay out of retrieval inputs, independent judgments and disagreements must 
 preserved, and split identities and ground truth frozen before predictions are seen.
 Previously examined development cases cannot become holdout cases. The Phase 3A
 promotion criteria are unchanged; no semantic or hybrid candidate is promoted.
+
+## Verification record
+
+The full backend run on commit `80750052a30f6c35d587e7503a17d481849bc187` used
+new disposable PostgreSQL databases and recorded **1,729 passed, 55 skipped, 0 failed,
+0 errors**, with two existing warnings. The 55 skips comprise 13 real-worker opt-ins,
+13 macOS sandbox opt-ins, 10 separately gated semantic PostgreSQL cases, 8 P191
+PostgreSQL cases, 3 isolated synthetic-execution opt-ins, 3 benchmark captures,
+2 parser-broker cases, 2 optional inference-dependency cases and 1 trusted-host-report
+case. The ten semantic PostgreSQL cases were exercised separately with controlled
+synthetic vectors in a **50-passed** semantic/provenance PostgreSQL selection. The
+counterbalanced benchmark capture was also run separately and passed. These selections
+overlap; they are not independent totals. Full Ruff and `git diff --check` passed.
+
+The first full suite recorded **1,727 passed, 1 failed, 55 skipped** because the mock
+provider fixture was still at `0020`; the reviewed `0024` fixture correction described
+above was applied before the passing run. The first expanded PostgreSQL semantic and
+provenance selection had two failures: a synthetic cross-snapshot setup attempted to
+publish two snapshots for one repository, and the version trigger emitted a different
+exception class on PostgreSQL than on SQLite. The fixture was corrected to use an
+unpublished second snapshot and the PostgreSQL trigger now uses constraint SQLSTATE
+`23514`; the complete selection was rerun successfully. These were retained failures,
+not skips. The database was disposable and no historical database was modified.
