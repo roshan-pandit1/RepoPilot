@@ -88,3 +88,20 @@ def test_synthetic_vectors_remain_rejected_outside_test_mode(monkeypatch):
         comparison.compare(None, [{'id': 'one', 'title': 'title', 'body': 'body'}],
                            scope=scope, identity=identity, query_vectors={'one': [1.0, 0.0]},
                            allow_synthetic=True)
+
+
+def test_observer_wraps_each_retrieval_trial(monkeypatch):
+    scope, identity, lex, sem = fixture_data()
+    monkeypatch.setattr(comparison, 'retrieve_candidates', lambda *_a, **_k: [lex])
+    monkeypatch.setattr(comparison, 'retrieve_symbols', lambda *_a, **_k: [lex])
+    monkeypatch.setattr(comparison, 'retrieve_semantic', lambda *_a, **_k: SimpleNamespace(candidates=(sem,)))
+    monkeypatch.setattr(comparison, 'build_variant', lambda *_a, **_k: SimpleNamespace(
+        results=(SimpleNamespace(candidate=sem),)))
+    seen = []
+    def observer(name, case, function):
+        seen.append((name, case['id']))
+        return function(case)
+    results = comparison.compare(None, [{'id': 'one', 'title': 'title', 'body': 'body'}],
+        scope=scope, identity=identity, query_vectors={'one': [1.0, 0.0]},
+        repetitions=1, allow_synthetic=True, observer=observer)
+    assert len(seen) == 5 and {name for name, _ in seen} == {row['variant'] for row in results}

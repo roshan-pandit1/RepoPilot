@@ -16,7 +16,7 @@ from app.modules.investigation.retrieval import retrieve_candidates
 
 
 def compare(factory, cases, *, scope: SourceScope, identity: ModelIdentity, query_vectors: dict,
-            repetitions: int = 3, seed: int = 3103, allow_synthetic: bool = False):
+            repetitions: int = 3, seed: int = 3103, allow_synthetic: bool = False, observer=None):
     """Return raw paired trials A-E; only issue title/body reach lexical retrievers.
 
     Vectors must be precomputed from the same case input by the caller. This cannot
@@ -25,7 +25,8 @@ def compare(factory, cases, *, scope: SourceScope, identity: ModelIdentity, quer
     """
     if (not isinstance(scope, SourceScope) or not isinstance(identity, ModelIdentity)
             or not isinstance(cases, list) or not 1 <= len(cases) <= 100
-            or not isinstance(query_vectors, dict) or type(allow_synthetic) is not bool):
+            or not isinstance(query_vectors, dict) or type(allow_synthetic) is not bool
+            or (observer is not None and not callable(observer))):
         raise ValueError('phase3d_invalid_comparison')
     ids = [case.get('id') if isinstance(case, dict) else None for case in cases]
     if (any(not isinstance(case_id, str) or not case_id for case_id in ids)
@@ -63,4 +64,10 @@ def compare(factory, cases, *, scope: SourceScope, identity: ModelIdentity, quer
         'p3c-lex-sem-rrf-v1': lambda case: mixed(case, 'p3c-lex-sem-rrf-v1', include_symbols=False),
         'p3c-lex-sym-sem-rrf-v1': lambda case: mixed(case, 'p3c-lex-sym-sem-rrf-v1', include_symbols=True),
     }
+    if observer is not None:
+        # Experimental instrumentation only. The observer must invoke the
+        # supplied function exactly once and propagate its results and failures.
+        def observe(name, fn):
+            return lambda case: observer(name, case, fn)
+        variants = {name: observe(name, fn) for name, fn in variants.items()}
     return measure(cases, variants, repetitions=repetitions, seed=seed)
