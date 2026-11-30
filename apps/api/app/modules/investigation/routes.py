@@ -550,6 +550,9 @@ def evidence(request: Request, repository_id: int = Path(gt=0, lt=2**63), job_id
                   "end_line": chunk.end_line, "commit_sha": snapshot.commit_sha,
                   "url": github_citation(name, snapshot.commit_sha, file.path, chunk.start_line, chunk.end_line)}
                  for item, chunk, file in rows]
+        for result, (item, _, _) in zip(items, rows, strict=True):
+            if item.retrieval_provenance is not None:
+                result['retrieval_provenance'] = item.retrieval_provenance
         if include_snippets:
             for result, (_, chunk, _) in zip(items, rows, strict=True):
                 snippet, truncated = source_excerpt(chunk.source_text, identity, request)

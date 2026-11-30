@@ -194,6 +194,27 @@ def retrieve_candidates(factory, *, queries, snapshot_id, repository_id, tenant_
 
 def load_verified_evidence(db, job, snapshot):
     """Load only complete, unchanged chunk references owned by the pinned snapshot."""
+    from app.modules.investigation.retrieval_provenance import validate_algorithm, validated_provenance
+
+    version = job.evidence_manifest_version
+    if version not in ('evidence-v1', 'evidence-v2'):
+        raise InvalidEvidence('invalid_manifest_version')
+    if version == 'evidence-v1' and job.query_version not in ('terms-v1', 'terms-v2'):
+        raise InvalidEvidence('invalid_manifest_algorithm')
+    if version == 'evidence-v2':
+        try:
+            algorithm = validate_algorithm(job.query_version)
+        except ValueError:
+            raise InvalidEvidence('invalid_manifest_algorithm') from None
+        publication = db.get(SnapshotPublication, snapshot.id)
+        if (snapshot.id != job.snapshot_id or snapshot.repository_id != job.repository_id
+                or snapshot.tenant_id != job.tenant_id or snapshot.commit_sha != job.snapshot_commit_sha
+                or not publication or publication.repository_id != job.repository_id
+                or publication.tenant_id != job.tenant_id or publication.commit_sha != job.snapshot_commit_sha
+                or publication.revoked_at is not None or publication.revocation_reason is not None
+                or (publication.file_count, publication.chunk_count, publication.skipped_count)
+                != (snapshot.file_count, snapshot.chunk_count, snapshot.skipped_count)):
+            raise InvalidEvidence('missing_or_invalid_v2_publication')
     rows = db.execute(select(InvestigationEvidence, CodeChunk, IndexedFile).join(CodeChunk,
         InvestigationEvidence.chunk_id == CodeChunk.id).join(IndexedFile,
         CodeChunk.file_id == IndexedFile.id).where(InvestigationEvidence.job_id == job.id,
@@ -207,30 +228,57 @@ def load_verified_evidence(db, job, snapshot):
     if (len(rows) != expected or expected > (job.evidence_limit or 0)
             or [item.rank for item, _, _ in rows] != list(range(1, len(rows) + 1))):
         raise InvalidEvidence("invalid_evidence")
+    if version == 'evidence-v2' and not rows and algorithm[3]:
+        # No job-level model/fusion configuration exists yet.  An empty v2
+        # result must not appear reproducible without recording that context.
+        raise InvalidEvidence('missing_v2_result_provenance')
     for item, chunk, file in rows:
         if (fingerprint_chunk(chunk, file) != item.chunk_fingerprint or chunk.start_line < 1
                 or chunk.end_line < chunk.start_line
                 or len(chunk.source_text.splitlines()) != chunk.end_line - chunk.start_line + 1):
             raise InvalidEvidence("invalid_evidence")
+        if version == 'evidence-v1':
+            if item.method != 'keyword' or item.retrieval_provenance is not None:
+                raise InvalidEvidence('invalid_legacy_provenance')
+        else:
+            try:
+                validated_provenance(item.retrieval_provenance, method=item.method, algorithm=job.query_version)
+            except ValueError:
+                raise InvalidEvidence('invalid_retrieval_provenance') from None
     manifest = db.get(InvestigationEvidenceManifest, job.id) if job.status == "completed" else None
+    if version == 'evidence-v2' and job.status == 'completed' and not manifest:
+        raise InvalidEvidence('missing_v2_manifest')
     if manifest and (manifest.snapshot_id != snapshot.id or manifest.repository_id != job.repository_id
             or manifest.tenant_id != job.tenant_id or manifest.commit_sha != job.snapshot_commit_sha
-            or manifest.version != "evidence-v1" or manifest.evidence_count != len(rows)
+            or manifest.version != version or manifest.evidence_count != len(rows)
             or not job.completed_at or utc(manifest.recorded_at) > utc(job.completed_at)
-            or manifest.digest != evidence_manifest_digest(job, rows)):
+            or manifest.digest != evidence_manifest_digest(job, rows, version=version)):
         raise InvalidEvidence("invalid_manifest")
     return rows
 
 
-def evidence_manifest_digest(job, rows):
+def evidence_manifest_digest(job, rows, *, version='evidence-v1'):
     """Hash a versioned, ordered and ownership-bound representation of saved evidence."""
-    document = {"version": "evidence-v1", "job_id": job.id, "snapshot_id": job.snapshot_id,
+    if version not in ('evidence-v1', 'evidence-v2'):
+        raise InvalidEvidence('invalid_manifest_version')
+    document = {"version": version, "job_id": job.id, "snapshot_id": job.snapshot_id,
                 "repository_id": job.repository_id, "tenant_id": job.tenant_id,
                 "commit_sha": job.snapshot_commit_sha,
                 "items": [[item.id, item.chunk_id, item.rank, item.query_id, item.query_hash,
                            item.query_rank, item.method, item.chunk_fingerprint,
                            utc(item.created_at).isoformat(timespec="microseconds")]
                           for item, _, _ in rows]}
+    if version == 'evidence-v2':
+        from app.modules.investigation.retrieval_provenance import validate_algorithm, validated_provenance
+        try:
+            algorithm = validate_algorithm(job.query_version)
+            if not rows and algorithm[3]:
+                raise ValueError('missing_v2_result_provenance')
+            document['query_version'] = job.query_version
+            document['retrieval_provenance'] = [validated_provenance(item.retrieval_provenance,
+                method=item.method, algorithm=job.query_version) for item, _, _ in rows]
+        except ValueError:
+            raise InvalidEvidence('invalid_retrieval_provenance') from None
     return sha256(json.dumps(document, ensure_ascii=True, sort_keys=True,
                              separators=(",", ":")).encode("ascii")).hexdigest()
 
@@ -241,7 +289,8 @@ def record_evidence_manifest(db, job, snapshot):
     rows = load_verified_evidence(db, job, snapshot)
     db.add(InvestigationEvidenceManifest(job_id=job.id, snapshot_id=snapshot.id,
         repository_id=job.repository_id, tenant_id=job.tenant_id, commit_sha=snapshot.commit_sha,
-        evidence_count=len(rows), digest=evidence_manifest_digest(job, rows), version="evidence-v1",
+        evidence_count=len(rows), digest=evidence_manifest_digest(job, rows, version=job.evidence_manifest_version),
+        version=job.evidence_manifest_version,
         recorded_at=now()))
 
 
@@ -268,6 +317,8 @@ def readable_snapshot(db, job, *, allow_historical=False, lock=False):
             raise SnapshotUnavailable()
     publication_stmt = select(SnapshotPublication).where(SnapshotPublication.snapshot_id == snapshot.id)
     publication = db.scalar(publication_stmt.with_for_update() if lock else publication_stmt)
+    if job.evidence_manifest_version == 'evidence-v2' and not publication:
+        raise SnapshotUnavailable()
     if publication and (publication.repository_id != job.repository_id or publication.tenant_id != job.tenant_id
                         or publication.commit_sha != job.snapshot_commit_sha or publication.revoked_at is not None
                         or publication.revocation_reason is not None
@@ -280,7 +331,7 @@ def readable_snapshot(db, job, *, allow_historical=False, lock=False):
         raise SnapshotUnavailable()
     manifest_stmt = select(InvestigationEvidenceManifest).where(InvestigationEvidenceManifest.job_id == job.id)
     manifest = db.scalar(manifest_stmt.with_for_update() if lock else manifest_stmt) if job.status == "completed" else None
-    if historical and not manifest:
+    if (historical or job.status == 'completed' and job.evidence_manifest_version == 'evidence-v2') and not manifest:
         raise SnapshotUnavailable()
     if manifest:
         load_verified_evidence(db, job, snapshot)
