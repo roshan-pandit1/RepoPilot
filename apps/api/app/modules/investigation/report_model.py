@@ -26,6 +26,17 @@ _UNSAFE_OUTPUT = re.compile(
     r"|\b(?:curl|wget|bash|sh|python|powershell)\s+(?:-|https?://|[\"'])"
     r"|\b(?:rm|chmod|sudo)\s+-[a-z])")
 _UNSAFE_CONTROL = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]')
+# Report generation has no authority to execute the reviewed program, apply a
+# patch, or verify a fix. Reject explicit claims that it did so. This is a
+# narrow safeguard, not a general factual-consistency or entailment checker.
+_UNPERFORMED_VERIFICATION = re.compile(
+    r'(?i)(\b(?:i|we|the (?:model|assistant|report|system))\s+'
+    r'(?:(?:have|successfully|already|personally)\s+){0,2}'
+    r'(?:ran|executed|tested|verified|confirmed|reproduced|validated|applied|deployed)\b'
+    r'|(?<!no )\b(?:fix|patch|remediation|solution|tests?|issue|bug|vulnerability|application|code)\b'
+    r'[^.!?\n]{0,40}\b(?:has|have|was|were|is|are)\s+(?:been\s+)?'
+    r'(?:verified|validated|tested|reproduced|fixed|resolved|applied|executed|passed)\b)'
+)
 
 
 class ModelError(Exception):
@@ -197,7 +208,8 @@ def get_investigation_model() -> InvestigationModel:
 
 
 def _bounded(value: str, limit: int) -> str:
-    return value.encode('utf-8', errors='replace')[:limit].decode('utf-8', errors='ignore')
+    # Negative slices remove bytes from the end instead of enforcing a budget.
+    return value.encode('utf-8', errors='replace')[:max(0, limit)].decode('utf-8', errors='ignore')
 
 
 def sanitize_issue_text(value: str, limit: int) -> str:
@@ -215,11 +227,13 @@ def sanitize_issue_text(value: str, limit: int) -> str:
 
 def sanitize_source(text: str, limit: int) -> str:
     """Keep code structure while omitting string literals, comments and sensitive names."""
+    if limit <= 0:
+        return ''
     try:
         tokens = []
         for token in tokenize.generate_tokens(io.StringIO(text).readline):
             if tokenize.tok_name.get(token.type, '').startswith(('FSTRING', 'TSTRING')):
-                return '[source excerpt unavailable]'
+                return _bounded('[source excerpt unavailable]', limit)
             value = token.string
             if token.type == tokenize.STRING:
                 value = "'[literal omitted]'"
@@ -234,7 +248,7 @@ def sanitize_source(text: str, limit: int) -> str:
         result = tokenize.untokenize(tokens)
         return _bounded(result, limit)
     except (tokenize.TokenError, IndentationError, SyntaxError, ValueError):
-        return '[source excerpt unavailable]'
+        return _bounded('[source excerpt unavailable]', limit)
 
 
 def build_package(*, investigation_id: str, repository_id: int, issue_id: int, issue_number: int,
@@ -284,6 +298,10 @@ def validate_draft(result: ModelResult, request: InvestigationInput) -> dict:
     """Treat model output as untrusted; only supplied persisted evidence is authoritative."""
     if not isinstance(result, ModelResult) or not isinstance(result.raw_json, str):
         raise ModelError('model_output_invalid')
+    if result.error_code is not None:
+        # Never accept a draft coupled to an error, even if a faulty adapter
+        # supplies otherwise valid JSON. Do not expose provider-controlled text.
+        raise ModelError('model_output_invalid')
     try:
         output_size = len(result.raw_json.encode('utf-8'))
     except UnicodeEncodeError:
@@ -323,6 +341,7 @@ def validate_draft(result: ModelResult, request: InvestigationInput) -> dict:
            and not any(text == h.explanation for h in data.hypotheses) for text in text_fields):
         raise ModelError('model_output_invalid')
     if any(_URL.search(text) or _SENSITIVE.search(text) or _UNSAFE_OUTPUT.search(text)
+           or _UNPERFORMED_VERIFICATION.search(text)
            or _UNSAFE_CONTROL.search(text) for text in text_fields):
         raise ModelError('model_output_unsafe')
     output = data.model_dump(mode='json')

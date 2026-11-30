@@ -142,3 +142,33 @@ def test_duplicate_json_keys_and_untrusted_urls_are_rejected():
     draft['next_steps'] = ['Fetch ftp://example.invalid/private']
     with pytest.raises(ModelError, match='model_output_unsafe'):
         validate_draft(ModelResult(json.dumps(draft)), package(False))
+
+
+@pytest.mark.parametrize('claim', [
+    'I ran the tests and confirmed the fix.',
+    'We executed the application and reproduced the issue.',
+    'The model verified that the patch fixes this issue.',
+    'The fix has been verified to work.',
+])
+def test_report_rejects_explicit_unperformed_verification_claims(claim):
+    request = package()
+    draft = json.loads(MockInvestigationModel().generate(model_request(request), timeout_seconds=2).raw_json)
+    draft['hypotheses'][0]['explanation'] = claim
+    with pytest.raises(ModelError, match='model_output_unsafe'):
+        validate_draft(ModelResult(json.dumps(draft)), request)
+
+
+def test_provider_error_cannot_be_accepted_as_a_successful_report():
+    request = package()
+    output = MockInvestigationModel().generate(model_request(request), timeout_seconds=2)
+    with pytest.raises(ModelError, match='model_output_invalid'):
+        validate_draft(replace(output, error_code='provider_failed'), request)
+
+
+def test_debugging_recommendation_remains_a_recommendation():
+    request = package()
+    draft = json.loads(MockInvestigationModel().generate(model_request(request), timeout_seconds=2).raw_json)
+    draft['next_steps'] = ['Verify the proposed fix with focused tests.']
+    draft['hypotheses'][0]['missing_or_contradictory'] = [
+        'The fix has not been verified.', 'No fix was verified.']
+    assert validate_draft(ModelResult(json.dumps(draft)), request)['next_steps'] == draft['next_steps']

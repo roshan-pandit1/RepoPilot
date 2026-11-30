@@ -492,6 +492,29 @@ def test_model_failure_is_sanitized_and_retryable(client, factory, github_auth, 
     assert 'private-token-fixture' not in caplog.text
 
 
+@pytest.mark.parametrize('failure', ['provider_error_with_valid_json', 'unperformed_verification'])
+def test_invalid_provider_result_never_persists_a_report(client, factory, github_auth, monkeypatch, failure):
+    parent, _, _ = setup_parent(client, factory, github_auth, monkeypatch)
+    task = request_report(client, parent)
+
+    class FaultyModel(MockInvestigationModel):
+        def generate(self, request, *, timeout_seconds):
+            result = super().generate(request, timeout_seconds=timeout_seconds)
+            if failure == 'provider_error_with_valid_json':
+                return ModelResult(result.raw_json, error_code='provider_failed')
+            draft = json.loads(result.raw_json)
+            draft['summary'] = 'I ran the tests and confirmed the fix.'
+            return ModelResult(json.dumps(draft))
+
+    process_report(task, factory, github_auth, FaultyModel())
+    with factory() as db:
+        saved_job = db.get(InvestigationReportJob, task)
+        assert saved_job.status == 'failed'
+        assert saved_job.error_code == ('model_output_invalid' if failure == 'provider_error_with_valid_json'
+                                        else 'model_output_unsafe')
+        assert db.scalar(select(InvestigationReport)) is None
+
+
 def test_unsupported_hypothesis_is_explicit_and_not_fabricated(client, factory, github_auth, monkeypatch):
     parent, _, _ = setup_parent(client, factory, github_auth, monkeypatch)
     task = request_report(client, parent)
