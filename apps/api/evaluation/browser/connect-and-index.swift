@@ -55,7 +55,7 @@ final class Probe: NSObject, WKNavigationDelegate {
           const connect=[...row.querySelectorAll('button')].find(x=>x.textContent.trim()==='Connect');if(!connect)throw Error('connect absent');connect.click();
           await wait(()=>row.innerText.includes('Connected'),'repository connected',150);
         }
-        const toggle=await wait(()=>document.querySelector('button[aria-label="Open repository list"]'),'repo selector');toggle.click();
+        const toggle=await wait(()=>{const b=document.querySelector('button[aria-label="Open repository list"]');return b&&!b.disabled&&b},'repo selector enabled');toggle.click();
         (await wait(()=>[...document.querySelectorAll('[role="option"]')].find(x=>x.innerText.includes(expected)),'repo option')).click();
         await wait(()=>document.querySelector('#code-search')?.innerText.includes(expected),'selected repo');
         if(stage===0){

@@ -85,9 +85,18 @@ Before a synthetic-only trial, establish and review a supported investigation
 provider path with a fixed model identity, authenticated scoped approval,
 bounded request and response, network and resource controls, and no fallback
 to paid or external inference. Reverify artifact hashes and toolchain identity;
-use only a small list of original synthetic issue/evidence examples with an
-explicit request count and time/resource budget. Request the user's separate
-approval for that exact packet and any required runtime action. No model
+use only three original synthetic cases: `exact_function`, `ambiguous`, and
+`no_evidence` from `apps/api/evaluation/mock-report-v1.json` (SHA-256
+`8c0cf26291fc15c2f3fcba3c84ec2d82e7f9f382150b4fc74176d5a7b6eeb615`), with
+the synthetic `package()` source in `tests/test_report_model.py` and the
+second synthetic range constructed by `tests/test_report_evaluation.py` for
+the ambiguous case. Proposed maximum: one request per case, no retries, no
+more than 4,096 input tokens or 1,024 output tokens per request, 60 seconds
+per request, and a monitored 8 GiB process RSS stop threshold. These are
+proposed limits, not measurements or a hard process-tree memory guarantee.
+Use a network-isolated, disposable local runtime, no tool execution and no
+real repository source. Request the user's separate approval for that exact
+packet and any required runtime action after the guard exists. No model
 download, credentials or paid inference is proposed. A later real-source trial
 needs its own exact source-bound approval and the incomplete guard requirements
 must be fulfilled first. Approval does not excuse bypassing them.
@@ -122,3 +131,39 @@ it is not evidence of real reasoning. Real-model execution, an end-to-end
 local provider, calibrated usefulness, independent human review, private-source
 controls and production operations remain release gates. The MVP verdict is
 **NO_GO**.
+
+## Verification in this phase
+
+On code commit `84b7e717394d2c32915af8bbc6dc1af5b1c7db2f`, the full backend
+suite ran against an isolated disposable PostgreSQL environment: **1,756
+passed, 58 skipped, zero failed or errors**. The skipped selections require
+explicitly opted-in worker, macOS sandbox, disposable PostgreSQL, parser-broker,
+local-runtime, model-capture or trusted-host configurations. A focused host
+selection passed **127** with **5 skips**. A separate real-PostgreSQL report,
+authorization, evidence, historical-readability and idempotency selection
+passed **211** with no skips; its network profile denied outbound connections
+except the disposable database port. These selections overlap the full suite.
+Ruff and `git diff --check` passed. The prior Phase 3D model-capture opt-in was
+not activated. No provider inference was performed in these tests.
+
+An isolated synthetic full-stack retry at the same application commit passed
+three WebKit stages: connection/indexing, investigation/mock report, and keyed
+retry/deliberate reinvestigation. It exercised PostgreSQL, Redis, dispatcher,
+Celery, API and frontend; the second tenant received 404 for investigation,
+evidence, report and CIE. The retry persisted one index and publication,
+three investigations with manifests and processed outboxes, and one mock
+report with processed outbox. Source-fingerprint, evidence-manifest and
+report-citation checks passed. Browser logs contained zero JavaScript errors,
+one aborted dashboard fetch, an expected disabled-PR 503 and an initial report
+404. The OAuth navigation used a synthetic callback rather than live GitHub.
+
+The **first attempt failed** after refresh with `timeout repo option`; its logs
+did not establish the cause. The retry changed the browser harness to wait for
+the repository toggle to become enabled before clicking. That timing change is
+plausible but is not proof of the original failure's cause. The wait correction
+is retained in the repository; both attempts and the private patch are retained
+in the Phase 4A full-stack artifact directory. One original verifier JSON had a
+stale database label despite checking the correct isolated target; a separate
+corrected evidence file preserves that distinction. Owned services were stopped;
+their disposable volumes and evidence were retained. This is mock-provider
+browser evidence, not real AI or live GitHub acceptance.
