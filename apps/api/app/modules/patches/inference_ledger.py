@@ -38,8 +38,12 @@ _REPORT_CASES = {
     "no_evidence": ("No indexed source found", ""),
 }
 _REPORT_PATHS = {"src/tasks.py", "src/other.py"}
-_REPORT_SOURCE_LENGTH = 70
-_REPORT_SOURCE_SHA256 = "42a148a1b471a1c9f7e9a05b363c14ebaa3f71292fbedbb5a32053f5c8c3bd16"
+# Hashes cover the exact sanitized excerpts, not the original fixture files.
+# The original bytes and both identities are recorded in the fixture manifest.
+_REPORT_SOURCES = {
+    "src/tasks.py": (146, "c9e558f87c10fe7e606b4f5bf49104b0c0bc481820b9c6fb5eb8acbcc173674b"),
+    "src/other.py": (63, "703c7e8af53315e7a128893006ae0d57393a4e9dfd692fdea1355dff86c3e90d"),
+}
 _REPORT_CASE_PATHS = {
     "exact_function": {"src/tasks.py"},
     "ambiguous": {"src/tasks.py", "src/other.py"},
@@ -110,8 +114,8 @@ def canonical_identity(identity: dict) -> bytes:
     if report_scope:
         case_paths = _REPORT_CASE_PATHS.get(identity.get("case_id"))
         if (case_paths is None or paths != case_paths
-                or any(item["byte_length"] != _REPORT_SOURCE_LENGTH
-                       or item["sha256"] != _REPORT_SOURCE_SHA256 for item in sources)):
+                or any((item["byte_length"], item["sha256"]) != _REPORT_SOURCES.get(item["path"])
+                       for item in sources)):
             raise LedgerError("identity_invalid")
     ids = set()
     for item in evidence:
@@ -122,13 +126,13 @@ def canonical_identity(identity: dict) -> bytes:
             raise LedgerError("identity_invalid")
         ids.add(item["id"])
     if report_scope:
-        expected_ranges = {} if identity.get("case_id") == "no_evidence" else {"src/tasks.py": (1, 3)}
+        expected_ranges = {} if identity.get("case_id") == "no_evidence" else {"src/tasks.py": (1, 4)}
         if identity.get("case_id") == "ambiguous":
-            expected_ranges["src/other.py"] = (6, 7)
+            expected_ranges["src/other.py"] = (1, 2)
         for item in evidence:
             if (item["path"] not in _REPORT_PATHS
                     or (item["start_line"], item["end_line"]) != expected_ranges.get(item["path"])
-                    or item["fingerprint"] != _REPORT_SOURCE_SHA256):
+                    or item["fingerprint"] != _REPORT_SOURCES[item["path"]][1]):
                 raise LedgerError("identity_invalid")
         if {item["path"] for item in evidence} != set(expected_ranges):
             raise LedgerError("identity_invalid")

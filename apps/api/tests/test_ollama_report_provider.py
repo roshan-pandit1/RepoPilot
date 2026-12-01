@@ -1,7 +1,9 @@
 """Synthetic transport tests for the guarded local report adapter; no model execution."""
 from copy import deepcopy
+import ast
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
+from pathlib import Path
 import asyncio
 import json
 
@@ -17,20 +19,27 @@ from app.modules.patches.guarded_transport import GuardedPilotTransport
 from app.modules.patches.inference_ledger import LedgerError, PilotLedger
 from test_report_model import package
 
+FIXTURE_ROOT = Path(__file__).resolve().parents[1] / "evaluation/fixtures/local-report-v1"
+
+
+def fixture_source(path):
+    return (FIXTURE_ROOT / path).read_text()
+
 
 def request_for(case_id="exact_function"):
     seed = package()
-    evidence = [{"chunk_id": item.chunk_id, "path": item.path, "symbol": item.symbol,
-                "start_line": item.start_line, "end_line": item.end_line,
-                "citation": item.citation.replace("alice/public", "synthetic/report-fixture"),
-                "source_text": item.excerpt} for item in seed.evidence]
+    evidence = [{"chunk_id": seed.evidence[0].chunk_id, "path": "src/tasks.py", "symbol": "process_sync",
+                "start_line": 1, "end_line": 4,
+                "citation": "https://github.com/synthetic/report-fixture/blob/" + seed.commit_sha + "/src/tasks.py#L1-L4",
+                "source_text": fixture_source("src/tasks.py")}]
     if case_id == "exact_function":
         title, body = "process_sync fails", "The named function is involved."
     elif case_id == "ambiguous":
         title, body = "Repository access is unavailable", "Several modules may be involved."
         evidence.append({**evidence[0], "chunk_id": "55555555-5555-4555-8555-555555555555",
-            "path": "src/other.py", "symbol": "other", "start_line": 6, "end_line": 7,
-            "citation": "https://github.com/synthetic/report-fixture/blob/" + seed.commit_sha + "/src/other.py#L6-L7"})
+            "path": "src/other.py", "symbol": "other", "start_line": 1, "end_line": 2,
+            "source_text": fixture_source("src/other.py"),
+            "citation": "https://github.com/synthetic/report-fixture/blob/" + seed.commit_sha + "/src/other.py#L1-L2"})
     elif case_id == "no_evidence":
         title, body, evidence = "No indexed source found", "", []
     else:
@@ -42,6 +51,32 @@ def request_for(case_id="exact_function"):
         repository_name="synthetic/report-fixture")
     built = type(built)(**{**built.__dict__, "truncated": False})
     return model_request(built)
+
+
+def test_synthetic_fixture_identity_and_developer_expected_branch():
+    """Check immutable bytes and source locations without executing repository code."""
+    from app.modules.investigation.report_model import sanitize_source
+
+    manifest = json.loads((FIXTURE_ROOT / "manifest.json").read_text())
+    assert manifest["version"] == "local-report-fixture-v1"
+    assert manifest["commit_identity"] == "a" * 40
+    for row in manifest["files"]:
+        raw = (FIXTURE_ROOT / row["path"]).read_bytes()
+        assert len(raw) == row["raw_bytes"] and sha256(raw).hexdigest() == row["raw_sha256"]
+        text = raw.decode("utf-8")
+        assert row["start_line"] == 1 and row["end_line"] == len(text.splitlines())
+        excerpt = sanitize_source(text, 800).encode()
+        assert len(excerpt) == row["sanitized_bytes"] and sha256(excerpt).hexdigest() == row["sanitized_sha256"]
+    root = ast.parse(fixture_source("src/tasks.py"))
+    function = root.body[0]
+    assert isinstance(function, ast.FunctionDef) and function.name == "process_sync"
+    branch = function.body[0]
+    assert isinstance(branch, ast.If) and isinstance(branch.test, ast.UnaryOp)
+    assert isinstance(branch.test.op, ast.Not) and isinstance(branch.test.operand, ast.Name)
+    assert branch.test.operand.id == "installation_active"
+    assert isinstance(branch.body[0], ast.Return) and isinstance(branch.body[0].value, ast.Constant)
+    assert branch.body[0].value.value is True
+    assert manifest["cases"]["no_evidence"]["paths"] == []
 
 
 def make_guard(tmp_path, request, *, response=None, delay=0, approved=True, tag_digest=None, timeout=30):
@@ -226,6 +261,17 @@ def test_guarded_empty_evidence_case_accepts_abstention(tmp_path):
     draft, _ = execute_model(OllamaInvestigationModel(guard), request.untrusted_data)
     assert draft["hypotheses"] == [] and draft["missing_evidence"]
     assert [path for _, path, _ in seen].count("/api/chat") == 1
+    assert ledger.status(key) == "SUCCEEDED"
+
+
+def test_guarded_ambiguous_case_accepts_two_independent_source_ranges(tmp_path):
+    request = request_for("ambiguous")
+    guard, ledger, key, _, fitted, _ = make_guard(tmp_path, request)
+    assert [(item.path, item.start_line, item.end_line) for item in fitted.untrusted_data.evidence] == [
+        ("src/tasks.py", 1, 4), ("src/other.py", 1, 2)]
+    assert fitted.untrusted_data.evidence[0].excerpt != fitted.untrusted_data.evidence[1].excerpt
+    draft, _ = execute_model(OllamaInvestigationModel(guard), request.untrusted_data)
+    assert draft["hypotheses"][0]["support_status"] == "speculative"
     assert ledger.status(key) == "SUCCEEDED"
 
 

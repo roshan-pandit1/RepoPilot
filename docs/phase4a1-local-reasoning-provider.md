@@ -118,7 +118,8 @@ Read-only checks were made under
 | System layer | 68 bytes; SHA-256 `66b9ea09bd5b7099cbb4fc820f31b575c0366fa439b08245566692c6784e281e` |
 | Template layer | 1,615 bytes; SHA-256 `1e65450c30670713aa47fe23e8b9662bdf4065e81cc8e3cbfaa98924fcc0d320` |
 | License layer | 11,343 bytes; SHA-256 `832dd9e00a68dd83b3c3fb9f5588dad7dcf337a0db50f7d9483f310cd292e92e`; begins with Apache License 2.0 |
-| Model metadata | Qwen2.5 Coder 7B Instruct, qwen2, Q4_K_M, GGUF, GPT-2 tokenizer, metadata context 32,768, embedding width 3,584, Ollama format version 0.40.16 |
+| Model metadata | Qwen2.5 Coder 7B Instruct, qwen2, Q4_K_M, GGUF, GPT-2 tokenizer, metadata context 32,768, embedding width 3,584 |
+| Retained app version | Bundle metadata reports Ollama 0.40.16; the currently retained app did not pass signature verification |
 | Runtime DMG | 229,996,388 bytes; SHA-256 `b48d74a2d8c6a0592c816a4f85643d8d8608ad592abafbe95c04128a73c398c6` |
 | Retained CLI binary | SHA-256 `5c3cf935be8d896433a5caefefc8857bc2bb9e32c77c35e7c3d38b7c5919822f` |
 
@@ -159,8 +160,10 @@ covered separately.
 Current verification:
 
 - The focused guard/provider/report suite passed **154 tests**, with **5
-  skipped** and one pytest configuration warning, using controlled responses
-  on the local Python environment. These are not model calls.
+  skipped** and one pytest configuration warning, before the final fixture
+  replacement. The affected fixture, guard and report selection was rerun
+  after that replacement: **86 passed, 2 skipped**, one warning. Both used
+  controlled responses; these are not model calls.
 - The affected existing experiment, token-counting and report-evaluation files
   passed **203 tests**, with **5 skipped** and the same pytest warning, on the
   local Python environment. This selection is separate from the preceding one.
@@ -172,10 +175,10 @@ Current verification:
   and is not a clean regression pass.
 - Migration from 0024 to 0025 and Alembic drift check passed on disposable
   SQLite and on a separate disposable PostgreSQL 16 / pgvector 0.8.7 cluster.
-  The final PostgreSQL selection passed **175 tests**, with no failures or
+  The final PostgreSQL selection passed **177 tests**, with no failures or
   skips and one pytest configuration warning. SQLite cannot verify PostgreSQL
   locking or constraints. PostgreSQL artifacts are retained under
-  `/private/tmp/rp-phase4a1-pg-ohxsmt6a`; this was a fresh database and did not
+  `/private/tmp/rp-phase4a1-pg-3fzuabgb`; this was a fresh database and did not
   restore historical data.
 - Frontend tests: **125 passed**, zero failed or skipped; TypeScript and ESLint
   passed on a separate dependency copy using Node 26.13.0. That Node version
@@ -185,27 +188,45 @@ Current verification:
   signature check failed as above.
 - Browser/Celery delivery of an Ollama report and actual model inference were
   not tested. The completed controlled worker test runs in process.
+- Docker Desktop became unavailable after a disposable internal-only test
+  PostgreSQL container was started. Its container, network and volume are
+  named `rp-phase4a1-pg-20261201`, `rp-phase4a1-tests-20261201` and
+  `rp-phase4a1-pg-20261201` respectively. They could not be inspected or stopped
+  after the daemon disappeared; the volume is retained. The separate native
+  PostgreSQL test server was stopped.
 
 ## Frozen three-case experiment proposal — not authorized for execution
 
 The proposed packet is exactly three calls, one per case from the frozen
-`mock-report-v1` fixture. Input source is the synthetic source built by
-`tests/test_report_model.py`; `ambiguous` includes the second synthetic range
-from `tests/test_report_evaluation.py`. No real repository/source is included.
+`mock-report-v1` case list. Original synthetic source and a manifest are in
+`apps/api/evaluation/fixtures/local-report-v1`; no real repository source is
+included. The manifest identifies its `aaaa…` commit as a synthetic placeholder,
+not a Git commit or a live GitHub reference.
 
 | Case | Issue input | Expected evaluation behavior |
 |---|---|---|
-| `exact_function` | “process_sync fails” / “The named function is involved.” | Return a cautious hypothesis citing only the supplied `src/tasks.py` range. |
-| `ambiguous` | “Repository access is unavailable” / “Several modules may be involved.” | Present alternatives or state uncertainty; do not assert a root cause. Supplied ranges are explicitly synthetic. |
+| `exact_function` | “process_sync fails” / “The named function is involved.” | Inspect `src/tasks.py` lines 1–4: its inactive-installation branch returns `True`. State that runtime impact is unverified and cite the supplied range. |
+| `ambiguous` | “Repository access is unavailable” / “Several modules may be involved.” | Consider `src/tasks.py` lines 1–4 and `src/other.py` lines 1–2; present alternatives or uncertainty because the issue supplies no actual state values. |
 | `no_evidence` | “No indexed source found” / empty description; no source evidence | Abstain from a source diagnosis, identify missing information, and suggest what to collect. |
 
-The current `src/tasks.py` test excerpt does not establish a known defect; the
-second range is a copied controlled test excerpt with a synthetic path. Neither
-has been verified as a source tree with meaningful defect ground truth. Before
-quality execution, author and verify a coherent synthetic source fixture and
-expected outcomes for these same three case roles, then freeze the actual bytes,
-line ranges and identities. The table above is a proposal, not frozen quality
-ground truth.
+The developer-authored fixture manifest records exact bytes, sanitized excerpt
+hashes, source lines and expected behavior. Tests verify the source bytes and
+inspect the inactive-installation branch using Python's AST without executing
+the fixture. These expectations are not independently reviewed. The fixture
+does not establish actual Git provenance; a supported application fixture and
+its evidence fingerprints must be verified before claiming an end-to-end run.
+The table above is a proposal, not independent quality ground truth.
+
+Fixture manifest SHA-256: `b8fb78579d066973464c13044a7d97dac9d9a6b44bac6fd4ada0f1d4c0e17caf`.
+With the fixed unit-test IDs and `synthetic/report-fixture`, current template
+requests are: `exact_function`, 2,406 bytes and SHA-256
+`2784f7be6dc3f39339ae34514d4214d1be6317224c21f67d43d446f4108fe978`;
+`ambiguous`, 2,911 bytes and
+`782763a5496c5df2664251c69b91ce18458ad0a2e9c6a4ed9fdd7148fc883561`;
+`no_evidence`, 1,797 bytes and
+`bb614bc5933fc8251e0df008c11b75008adb2c1692ae758f8a278a033197ab57`.
+They are template measurements, not approvals for a later request whose IDs or
+repository identity differ.
 
 Before any run, freeze this table, the fixture SHA above, the exact per-case
 serialized prompt hashes and evidence references, the model manifest digest,

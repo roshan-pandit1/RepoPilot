@@ -89,13 +89,13 @@ def test_guarded_local_provider_persists_and_reopens_report(client, factory, git
     from app.modules.investigation.report_model import build_package, model_request
     from app.modules.investigation.reporting import evidence_inputs
     from app.modules.investigation import report_worker
-    from test_ollama_report_provider import make_guard
+    from test_ollama_report_provider import fixture_source, make_guard
 
     snapshot_id, chunk_id = context(client, factory, github_auth)
-    source_text = 'def process_sync():\n    value = "fake-secret-value"\n    return value\n'
+    source_text = fixture_source('src/tasks.py')
     with factory.begin() as db:
         chunk = db.get(CodeChunk, chunk_id)
-        chunk.start_line, chunk.end_line, chunk.source_text = 1, 3, source_text
+        chunk.start_line, chunk.end_line, chunk.source_text = 1, 4, source_text
     prior_issue = github_auth.issue
     github_auth.issue = lambda token, name, number: {
         **prior_issue(token, name, number), 'title': 'process_sync fails',
@@ -116,7 +116,7 @@ def test_guarded_local_provider_persists_and_reopens_report(client, factory, git
             issue_id=parent.issue_id, issue_number=parent.issue_number, context=frozen_context,
             snapshot_id=snapshot.id, commit_sha=snapshot.commit_sha, evidence=inputs,
             repository_name=parent.source_repository_name)
-    assert 'fake-secret-value' not in package.evidence[0].excerpt
+    assert package.evidence[0].start_line == 1 and package.evidence[0].end_line == 4
     request = model_request(package)
     guard, ledger, key, _, _, _ = make_guard(tmp_path, request)
     model = OllamaInvestigationModel(guard)
