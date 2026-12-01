@@ -6,7 +6,7 @@ import json
 import re
 import time
 import tokenize
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -90,6 +90,7 @@ class EvidenceInput:
     end_line: int
     citation: str
     excerpt: str
+    excerpt_truncated: bool = False
 
 
 @dataclass(frozen=True)
@@ -106,11 +107,16 @@ class InvestigationInput:
     commit_sha: str
     evidence: tuple[EvidenceInput, ...]
     truncated: bool
+    repository_name: str = ''
     content_is_untrusted: bool = True
     issue_state: str = 'unknown'
     issue_created_at: str | None = None
     issue_updated_at: str | None = None
     issue_retrieved_at: str | None = None
+    omitted_evidence_ids: tuple[str, ...] = ()
+    input_token_estimate: int | None = None
+    input_token_budget: int | None = None
+    output_token_reserve: int | None = None
 
 
 @dataclass(frozen=True)
@@ -165,6 +171,11 @@ class ModelResult:
     output_tokens: int | None = None
     cost_microusd: int | None = None
     error_code: str | None = None
+    omitted_evidence_ids: tuple[str, ...] = ()
+    input_token_estimate: int | None = None
+    input_token_budget: int | None = None
+    output_token_reserve: int | None = None
+    context_truncated: bool = False
 
 
 class InvestigationModel(Protocol):
@@ -252,7 +263,8 @@ def sanitize_source(text: str, limit: int) -> str:
 
 
 def build_package(*, investigation_id: str, repository_id: int, issue_id: int, issue_number: int,
-                  context: dict, snapshot_id: str, commit_sha: str, evidence: list[dict]) -> InvestigationInput:
+                  context: dict, snapshot_id: str, commit_sha: str, evidence: list[dict],
+                  repository_name: str = '') -> InvestigationInput:
     """Build a size-limited projection. Only selected, already verified evidence is accepted."""
     budget = MAX_TEXT_BYTES
     truncated = bool(any(context.get('truncation', {}).values()) or len(evidence) > MAX_EVIDENCE)
@@ -268,26 +280,40 @@ def build_package(*, investigation_id: str, repository_id: int, issue_id: int, i
 
     title = take(context.get('title') or '', 500)
     body = take(context.get('body') or '', 2500)
+    if repository_name and not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repository_name):
+        raise ModelError('context_limit')
+    safe_repository_name = repository_name
+    budget -= len(safe_repository_name.encode('utf-8'))
+    if budget < 0:
+        raise ModelError('context_limit')
     labels_in = context.get('labels') or []
     comments_in = context.get('comments') or []
     truncated |= len(labels_in) > 10 or len(comments_in) > 3
     labels = tuple(take(label, 100) for label in labels_in[:10])
     comments = tuple(take(comment.get('body') or '', 500) for comment in comments_in[:3])
     items = []
+    omitted_evidence_ids = [item['chunk_id'] for item in evidence[MAX_EVIDENCE:]]
     for item in evidence[:MAX_EVIDENCE]:
         if len(item['path']) > 1000 or len(item['citation']) > 2048:
             raise ModelError('context_limit')
+        full_sanitized = sanitize_source(item['source_text'], max(1, len(item['source_text'].encode('utf-8')) * 2))
+        excerpt = take(item['source_text'], 800, source=True)
+        excerpt_truncated = excerpt != full_sanitized
+        if excerpt_truncated:
+            truncated = True
         items.append(EvidenceInput(chunk_id=item['chunk_id'], snapshot_id=snapshot_id, commit_sha=commit_sha,
             path=item['path'], symbol=item['symbol'], start_line=item['start_line'], end_line=item['end_line'],
-            citation=item['citation'], excerpt=take(item['source_text'], 800, source=True)))
+            citation=item['citation'], excerpt=excerpt, excerpt_truncated=excerpt_truncated))
     def date_text(value):
         if value is None:
             return None
         return str(value.isoformat() if hasattr(value, 'isoformat') else value)[:64]
     package = InvestigationInput(investigation_id, str(repository_id), str(issue_id), issue_number,
         title, body, labels, comments, snapshot_id, commit_sha, tuple(items), truncated,
+        repository_name=safe_repository_name,
         issue_state=context.get('state', 'unknown'), issue_created_at=date_text(context.get('created_at')),
         issue_updated_at=date_text(context.get('updated_at')), issue_retrieved_at=date_text(context.get('retrieved_at')))
+    package = replace(package, omitted_evidence_ids=tuple(omitted_evidence_ids))
     from dataclasses import asdict
     if len(json.dumps(asdict(package), ensure_ascii=True).encode()) > MAX_CONTEXT_BYTES:
         raise ModelError('context_limit')
@@ -311,6 +337,20 @@ def validate_draft(result: ModelResult, request: InvestigationInput) -> dict:
     for count in (result.input_tokens, result.output_tokens, result.cost_microusd):
         if count is not None and (type(count) is not int or count < 0 or count > 1_000_000_000):
             raise ModelError('model_usage_invalid')
+    if type(result.context_truncated) is not bool:
+        raise ModelError('model_usage_invalid')
+    context_values = (result.input_token_estimate, result.input_token_budget, result.output_token_reserve)
+    if any(value is not None for value in context_values):
+        if (any(type(value) is not int or value < 0 or value > MAX_CONTEXT_BYTES for value in context_values)
+                or result.input_token_estimate > result.input_token_budget
+                or result.output_token_reserve <= 0):
+            raise ModelError('model_usage_invalid')
+    if (not isinstance(result.omitted_evidence_ids, tuple)
+            or len(result.omitted_evidence_ids) > 30
+            or len(set(result.omitted_evidence_ids)) != len(result.omitted_evidence_ids)
+            or any(not isinstance(value, str) or not re.fullmatch(_ID, value)
+                   for value in result.omitted_evidence_ids)):
+        raise ModelError('model_usage_invalid')
     def unique_keys(pairs):
         result_dict = {}
         for key, value in pairs:
@@ -352,11 +392,23 @@ def validate_draft(result: ModelResult, request: InvestigationInput) -> dict:
 
 
 def execute_model(provider: InvestigationModel, request: InvestigationInput) -> tuple[dict, ModelResult]:
-    """Only the reviewed in-process mock identity is allowed; the adapter has no network access."""
-    if provider.provider != 'mock' or provider.model != 'deterministic-v1':
-        raise ModelError('model_not_enabled')
+    """Run the default mock or an explicitly guarded, one-use local report adapter."""
+    timeout = 2.0
+    if provider.provider == 'mock' and provider.model == 'deterministic-v1':
+        # Keep the existing provider contract: controlled mock implementations
+        # are used by the synthetic report/evaluation harnesses.
+        pass
+    else:
+        # Import lazily to keep the default worker path independent of the local
+        # runtime and avoid making Ollama a production configuration option.
+        from app.modules.investigation.ollama_report_provider import (
+            MAX_TIMEOUT_SECONDS, OllamaInvestigationModel,
+        )
+        if type(provider) is not OllamaInvestigationModel:
+            raise ModelError('model_not_enabled')
+        timeout = min(MAX_TIMEOUT_SECONDS, provider.timeout_seconds, 30.0)
     started = time.monotonic()
-    result = provider.generate(model_request(request), timeout_seconds=2.0)
-    if time.monotonic() - started > 2.0:
+    result = provider.generate(model_request(request), timeout_seconds=timeout)
+    if time.monotonic() - started > timeout:
         raise ModelTimeout('model_timeout')
     return validate_draft(result, request), result

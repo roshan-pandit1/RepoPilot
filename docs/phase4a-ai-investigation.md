@@ -167,3 +167,12 @@ stale database label despite checking the correct isolated target; a separate
 corrected evidence file preserves that distinction. Owned services were stopped;
 their disposable volumes and evidence were retained. This is mock-provider
 browser evidence, not real AI or live GitHub acceptance.
+
+## Phase 4A.1 implementation update
+
+The local provider implementation, 0025 report compatibility change, exact
+synthetic-scope guard, and controlled-response worker test are documented in
+[`phase4a1-local-reasoning-provider.md`](phase4a1-local-reasoning-provider.md).
+No model inference was performed. The retained `Ollama.app` signature check
+failed on revalidation, and the existing local ledger is not an authenticated
+RepoPilot approval route; therefore the three-case experiment remains disabled.

@@ -25,7 +25,7 @@ DATASET_HASH = '416cbf9e46b9399cf78d118f581a882d16cf512da439d352d3af29674c447bf6
 CASE_ID = 'signature_exact'
 REPOSITORY = 'roshan-pandit1/RepoPilot'
 EXPECTED_PATH = 'apps/api/app/modules/github/security.py'
-SUPPORTED_REVISIONS = frozenset(('0010', '0011', '0012', '0013', '0014', '0015', '0016', '0017', '0018', '0019', '0020', '0024'))
+SUPPORTED_REVISIONS = frozenset(('0010', '0011', '0012', '0013', '0014', '0015', '0016', '0017', '0018', '0019', '0020', '0024', '0025'))
 
 
 def require(condition, reason):
@@ -303,7 +303,8 @@ def _evaluate(root, url, run_id, output, summary):
                 context = build_context(issue, [], 902, REPOSITORY, 5, get_settings())
                 context['retrieved_at'] = datetime.fromisoformat(data['issue_retrieved_at'])
                 package = build_package(investigation_id=parent_id, repository_id=902, issue_id=990,
-                    issue_number=5, context=context, snapshot_id=snapshot_id, commit_sha=COMMIT, evidence=evidence_rows)
+                    issue_number=5, context=context, snapshot_id=snapshot_id, commit_sha=COMMIT,
+                    evidence=evidence_rows, repository_name=REPOSITORY)
                 require(payload == build_responses_payload(model_request(package), OUTPUT_LIMIT), 'request_projection_mismatch')
                 require('tools' not in payload and payload['service_tier'] == 'default'
                         and payload['prompt_cache_options'] == {'ttl': '30m'}, 'unsafe_provider_request')

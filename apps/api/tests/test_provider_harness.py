@@ -49,7 +49,7 @@ def test_reviewed_budget_covers_maximum_request():
 
 
 def test_disposable_evaluation_harness_uses_explicit_reviewed_revisions():
-    assert {"0018", "0019", "0020", "0024"} <= SUPPORTED_REVISIONS
+    assert {"0018", "0019", "0020", "0024", "0025"} <= SUPPORTED_REVISIONS
     # New schema heads must be reviewed; never inherit authorization automatically.
     assert "0021" not in SUPPORTED_REVISIONS
     assert "0023" not in SUPPORTED_REVISIONS
@@ -93,7 +93,7 @@ def test_fixture_workflow_with_fake_sqlite_retrieval(tmp_path, monkeypatch):
     env = {**os.environ, 'APP_ENV': 'test', 'DATABASE_URL': raw_url,
            'GITHUB_WEBHOOK_SECRET': 'fixture-' + 'x' * 40, 'GITHUB_OAUTH_ENABLED': 'false',
            'DEMO_AUTH_ENABLED': 'false', 'EMBEDDING_PROVIDER': 'disabled'}
-    subprocess.run([sys.executable, '-m', 'alembic', 'upgrade', '0024'], cwd=root / 'apps/api',
+    subprocess.run([sys.executable, '-m', 'alembic', 'upgrade', '0025'], cwd=root / 'apps/api',
                    env=env, capture_output=True, text=True, check=True)
     for name, value in {'APP_ENV': 'test', 'DATABASE_URL': raw_url, 'DEMO_AUTH_ENABLED': 'false',
         'GITHUB_WEBHOOK_SECRET': 'fixture-' + 'x' * 40, 'GITHUB_OAUTH_ENABLED': 'true',

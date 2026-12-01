@@ -80,6 +80,65 @@ def test_report_job_outbox_mock_output_and_duplicate_delivery(client, factory, g
     assert client.get(f'/v1/repositories/902/investigations/{parent}/evidence').status_code == 200
 
 
+def test_guarded_local_provider_persists_and_reopens_report(client, factory, github_auth, monkeypatch, tmp_path):
+    """Use controlled HTTP responses; this exercises integration, not model inference."""
+    from app.core.config import get_settings
+    from app.domain.models import CodeChunk
+    from app.modules.github.issue_context import build_context
+    from app.modules.investigation.ollama_report_provider import OllamaInvestigationModel
+    from app.modules.investigation.report_model import build_package, model_request
+    from app.modules.investigation.reporting import evidence_inputs
+    from app.modules.investigation import report_worker
+    from test_ollama_report_provider import make_guard
+
+    snapshot_id, chunk_id = context(client, factory, github_auth)
+    source_text = 'def process_sync():\n    value = "fake-secret-value"\n    return value\n'
+    with factory.begin() as db:
+        chunk = db.get(CodeChunk, chunk_id)
+        chunk.start_line, chunk.end_line, chunk.source_text = 1, 3, source_text
+    prior_issue = github_auth.issue
+    github_auth.issue = lambda token, name, number: {
+        **prior_issue(token, name, number), 'title': 'process_sync fails',
+        'body': 'The named function is involved.', 'labels': [], 'comments': 0}
+    github_auth.issue_comments = lambda *args: []
+    stub_retrieval(monkeypatch, factory, chunk_id)
+    parent_id = submit(client)
+    process_investigation(parent_id, factory, github_auth)
+
+    raw_issue = github_auth.issue('sensitive-github-token', 'alice/public', 5)
+    frozen_context = build_context(raw_issue, [], 902, 'alice/public', 5, get_settings())
+    monkeypatch.setattr(report_worker, 'build_context', lambda *args: frozen_context)
+    with factory() as db:
+        parent = db.get(InvestigationJob, parent_id)
+        snapshot = db.get(CodeSnapshot, snapshot_id)
+        inputs = evidence_inputs(db, parent, snapshot)
+        package = build_package(investigation_id=parent.id, repository_id=parent.repository_id,
+            issue_id=parent.issue_id, issue_number=parent.issue_number, context=frozen_context,
+            snapshot_id=snapshot.id, commit_sha=snapshot.commit_sha, evidence=inputs,
+            repository_name=parent.source_repository_name)
+    assert 'fake-secret-value' not in package.evidence[0].excerpt
+    request = model_request(package)
+    guard, ledger, key, _, _, _ = make_guard(tmp_path, request)
+    model = OllamaInvestigationModel(guard)
+    task = request_report(client, parent_id)
+    process_report(task, factory, github_auth, model)
+
+    with factory() as db:
+        report = db.scalar(select(InvestigationReport).where(InvestigationReport.report_job_id == task))
+        assert report and report.provider == 'ollama' and report.model == 'qwen2.5-coder:7b'
+        assert report.input_truncated is True
+        assert report.context_metadata['version'] == 'ollama-report-context-v1'
+        assert db.get(InvestigationReportJob, task).status == 'completed'
+        assert db.get(InvestigationReportOutbox, task).status == 'processed'
+    assert ledger.status(key) == 'SUCCEEDED'
+    reopened = client.get(report_url(parent_id))
+    assert reopened.status_code == 200
+    report_view = reopened.json()['report']
+    assert report_view['provider'] == 'ollama' and report_view['model'] == 'qwen2.5-coder:7b'
+    assert report_view['context_metadata']['version'] == 'ollama-report-context-v1'
+    assert report_view['hypotheses'][0]['evidence'][0]['path'] == 'src/tasks.py'
+
+
 def test_no_evidence_produces_no_supported_hypothesis(client, factory, github_auth, monkeypatch):
     from test_investigation_jobs import setup_issue as setup_empty_snapshot
     setup_empty_snapshot(client, github_auth, factory)

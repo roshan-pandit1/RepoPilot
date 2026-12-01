@@ -113,7 +113,8 @@ export function InvestigationReport({ envelope, repository }: { envelope: Report
   const report = envelope.report;
   return <section aria-label="Investigation report" className="rounded-xl border border-amber-400/30 bg-amber-950/30 p-4 sm:p-5">
     <p className="text-xs font-bold tracking-wide text-amber-200">{report.provider === "mock"
-      ? "MOCK REPORT — DEMONSTRATION ONLY" : "MODEL-GENERATED REPORT — HUMAN REVIEW REQUIRED"}</p>
+      ? "MOCK REPORT — DEMONSTRATION ONLY" : report.provider === "ollama"
+        ? "LOCAL MODEL REPORT — HUMAN REVIEW REQUIRED" : "MODEL-GENERATED REPORT — HUMAN REVIEW REQUIRED"}</p>
     <h3 className="mt-2 text-lg font-semibold">Investigation report</h3>
     <p className="mt-1 text-xs text-muted">{report.provider} · {report.model} · {date(report.created_at)}</p>
     <p className="mt-3 text-sm text-body">{report.disclaimer}</p>
@@ -130,6 +131,9 @@ export function InvestigationReport({ envelope, repository }: { envelope: Report
     <TextList title="Missing evidence" items={report.missing_evidence} /><TextList title="Next diagnostic steps" items={report.next_steps} />
     <TextList title="Warnings and limitations" items={report.warnings} />
     {(report.input_truncated || report.snapshot_partial) && <p className="mt-3 text-xs text-amber-200">The input or source snapshot was incomplete.</p>}
+    {!!report.context_metadata?.omitted_evidence_ids.length && <p className="mt-2 text-xs text-amber-200">
+      The model context did not include {report.context_metadata.omitted_evidence_ids.length} evidence range(s).
+    </p>}
   </section>;
 }
 

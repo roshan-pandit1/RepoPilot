@@ -83,7 +83,8 @@ def setup_fixture(client, factory, github, monkeypatch):
         evidence = evidence_inputs(db, parent, snapshot)
     context = build_context(issue, [], 902, REPOSITORY, 5, get_settings())
     package = build_package(investigation_id=parent_id, repository_id=902, issue_id=990, issue_number=5,
-        context=context, snapshot_id=snapshot_id, commit_sha=COMMIT, evidence=evidence)
+        context=context, snapshot_id=snapshot_id, commit_sha=COMMIT, evidence=evidence,
+        repository_name=REPOSITORY)
     payload, manifest = disclosure(ROOT, model_request(package), experiment_id=experiment_id, job_id=job_id)
     approval_id = create_fake_approval(factory, experiment_id=experiment_id, job_id=job_id,
                                        manifest=manifest, expires_at=now() + timedelta(minutes=30))

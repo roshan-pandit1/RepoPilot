@@ -25,10 +25,14 @@ export type Citation = { chunk_id: string; snapshot_id: string; commit_sha: stri
   symbol: string | null; start_line: number; end_line: number; url: string };
 export type Hypothesis = { title: string; explanation: string; observations: string[]; missing_or_contradictory: string[];
   evidence: Citation[]; contradictory_evidence: Citation[]; support_status: "speculative" | "unsupported"; uncertainty: "high" };
+export type ReportContextMetadata = { version: "ollama-report-context-v1"; input_token_estimate: number;
+  input_token_budget: 4096; output_token_reserve: 1024; omitted_evidence_ids: string[] };
 export type Report = { investigation_id: string; repository_id: string; issue_id: string; issue_number: number;
-  snapshot_id: string; commit_sha: string; provider: "mock" | "openai"; model: "deterministic-v1" | "gpt-5.6-terra"; status: "completed";
+  snapshot_id: string; commit_sha: string; provider: "mock" | "openai" | "ollama";
+  model: "deterministic-v1" | "gpt-5.6-terra" | "qwen2.5-coder:7b"; status: "completed";
   summary: string; hypotheses: Hypothesis[]; missing_evidence: string[]; next_steps: string[]; warnings: string[];
-  disclaimer: string; input_truncated: boolean; snapshot_partial: boolean; created_at: string };
+  disclaimer: string; input_truncated: boolean; snapshot_partial: boolean;
+  context_metadata: ReportContextMetadata | null; created_at: string };
 export type ReportEnvelope = { report_job_id: string; status: JobState; attempts: number;
   error_code: string | null; report: Report | null };
 export type InvestigationView = { context: IssueContext | null; job: Job | null; evidence: Evidence | null;
@@ -172,11 +176,22 @@ function reportResponse(value: unknown, job: Job, context: IssueContext, evidenc
   if (!object(r) || r.investigation_id !== job.job_id || r.repository_id !== repo.id || r.issue_id !== context.issue_id ||
       r.issue_number !== context.number || r.snapshot_id !== job.snapshot_id || r.commit_sha !== job.commit_sha ||
       !((r.provider === "mock" && r.model === "deterministic-v1") ||
-        (r.provider === "openai" && r.model === "gpt-5.6-terra")) || r.status !== "completed" ||
+        (r.provider === "openai" && r.model === "gpt-5.6-terra") ||
+        (r.provider === "ollama" && r.model === "qwen2.5-coder:7b")) || r.status !== "completed" ||
       !text(r.summary, 600) || !text(r.disclaimer, 300) || !text(r.created_at, 64) ||
       !Array.isArray(r.hypotheses) || r.hypotheses.length > 3 || !strings(r.missing_evidence, 4) ||
       !strings(r.next_steps, 4) || !strings(r.warnings, 4) || typeof r.input_truncated !== "boolean" ||
       typeof r.snapshot_partial !== "boolean") throw new Error("Invalid report response.");
+  // Older report responses predate context metadata. Normalize that absence
+  // for legacy providers while still requiring it for local model reports.
+  const metadata = r.context_metadata ?? null;
+  if (metadata !== null && (!object(metadata) || metadata.version !== "ollama-report-context-v1" ||
+      !number(metadata.input_token_estimate, 0, 4096) || metadata.input_token_budget !== 4096 ||
+      metadata.output_token_reserve !== 1024 || !Array.isArray(metadata.omitted_evidence_ids) ||
+      metadata.omitted_evidence_ids.length > 30 || !metadata.omitted_evidence_ids.every(validId) ||
+      new Set(metadata.omitted_evidence_ids).size !== metadata.omitted_evidence_ids.length))
+    throw new Error("Invalid report context metadata.");
+  if ((r.provider === "ollama") !== (metadata !== null)) throw new Error("Invalid report context metadata.");
   for (const h of r.hypotheses) {
     if (!object(h) || !text(h.title, 160) || !text(h.explanation, 500) || !strings(h.observations, 3) ||
         !strings(h.missing_or_contradictory, 3) || !Array.isArray(h.evidence) || h.evidence.length > 4 ||
@@ -192,7 +207,7 @@ function reportResponse(value: unknown, job: Job, context: IssueContext, evidenc
       seen.add(ref.chunk_id);
     }
   }
-  return value as ReportEnvelope;
+  return { ...value, report: { ...r, context_metadata: metadata } } as ReportEnvelope;
 }
 
 class RequestFailure extends Error {
@@ -263,7 +278,8 @@ export class InvestigationController {
   private failed(error: unknown, epoch: number) {
     if (epoch !== this.epoch || this.disposed) return;
     const safe = new Set(["Invalid issue context response.", "Invalid investigation status response.", "Invalid evidence response.",
-      "Invalid report response.", "Invalid report citation.", "Invalid submission response.", "Invalid report submission response."]);
+      "Invalid report response.", "Invalid report context metadata.", "Invalid report citation.",
+      "Invalid submission response.", "Invalid report submission response."]);
     const message = error instanceof RequestFailure ? error.message : error instanceof Error && error.name === "AbortError" ?
       "Request timed out. Please try again." : error instanceof Error && safe.has(error.message) ? error.message : "Request unavailable. Please try again.";
     // On any inability to revalidate, remove cached issue and source/report content.

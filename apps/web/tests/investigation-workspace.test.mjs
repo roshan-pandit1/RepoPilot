@@ -325,6 +325,32 @@ test("foreign report citations and mismatched issue or snapshot fail closed", as
   await other.loadIssue("5"); await other.openJob(jobId); assert.match(other.state.error, /Invalid investigation status/); other.dispose();
 });
 
+test("local reports require bounded context metadata and display omissions", async () => {
+  const local = structuredClone(report);
+  local.report.provider = "ollama";
+  local.report.model = "qwen2.5-coder:7b";
+  local.report.context_metadata = { version: "ollama-report-context-v1", input_token_estimate: 1200,
+    input_token_budget: 4096, output_token_reserve: 1024, omitted_evidence_ids: [chunk] };
+  const api = backend({ reportValue: local });
+  const c = new InvestigationController(repository, api.fetch, new FakeClock());
+  await c.loadIssue("5"); await c.openJob(jobId);
+  assert.equal(c.state.report.report.provider, "ollama");
+  const html = render(views.InvestigationReport, { envelope: c.state.report, repository });
+  assert.match(html, /LOCAL MODEL REPORT/);
+  assert.match(html, /did not include 1 evidence range/);
+  c.dispose();
+
+  for (const metadata of [null, { ...local.report.context_metadata, omitted_evidence_ids: [chunk, chunk] },
+    { ...local.report.context_metadata, input_token_estimate: 4097 }]) {
+    const invalid = { ...local, report: { ...local.report, context_metadata: metadata } };
+    const other = new InvestigationController(repository, backend({ reportValue: invalid }).fetch, new FakeClock());
+    await other.loadIssue("5"); await other.openJob(jobId);
+    assert.equal(other.state.report, null);
+    assert.match(other.state.error, /Invalid report context metadata/);
+    other.dispose();
+  }
+});
+
 test("invalid evidence citations and malformed reports fail closed", async () => {
   const badEvidence = { ...evidence, items: [{ ...item, url: "https://evil.invalid/source" }] };
   const api = backend({ evidenceValue: badEvidence }); const c = new InvestigationController(repository, api.fetch, new FakeClock());

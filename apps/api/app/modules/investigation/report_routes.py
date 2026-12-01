@@ -1,10 +1,11 @@
 """Explicit report requests and authorized read-only report access."""
 from datetime import datetime
+import re
 from typing import Literal
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -48,6 +49,24 @@ class HypothesisView(BaseModel):
     uncertainty: Literal['high']
 
 
+class ReportContextMetadata(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    version: Literal['ollama-report-context-v1']
+    input_token_estimate: int = Field(ge=0, le=4096)
+    input_token_budget: Literal[4096]
+    output_token_reserve: Literal[1024]
+    omitted_evidence_ids: list[str] = Field(max_length=30)
+
+    @field_validator('omitted_evidence_ids')
+    @classmethod
+    def valid_omitted_ids(cls, values):
+        if (len(values) != len(set(values))
+                or any(not re.fullmatch(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', value)
+                       for value in values)):
+            raise ValueError('invalid evidence identifier')
+        return values
+
+
 class ReportView(BaseModel):
     investigation_id: str
     repository_id: str
@@ -55,8 +74,8 @@ class ReportView(BaseModel):
     issue_number: int
     snapshot_id: str
     commit_sha: str
-    provider: Literal['mock', 'openai']
-    model: Literal['deterministic-v1', 'gpt-5.6-terra']
+    provider: Literal['mock', 'openai', 'ollama']
+    model: Literal['deterministic-v1', 'gpt-5.6-terra', 'qwen2.5-coder:7b']
     status: Literal['completed']
     disclaimer: str
     summary: str
@@ -69,7 +88,18 @@ class ReportView(BaseModel):
     input_tokens: int | None
     output_tokens: int | None
     cost_microusd: int | None
+    context_metadata: ReportContextMetadata | None = None
     created_at: datetime
+
+    @model_validator(mode='after')
+    def validate_provider_identity(self):
+        expected = {'mock': 'deterministic-v1', 'openai': 'gpt-5.6-terra',
+                    'ollama': 'qwen2.5-coder:7b'}
+        if expected[self.provider] != self.model:
+            raise ValueError('provider/model mismatch')
+        if (self.provider == 'ollama') != (self.context_metadata is not None):
+            raise ValueError('provider/context metadata mismatch')
+        return self
 
 
 class ReportEnvelope(BaseModel):
@@ -225,5 +255,6 @@ def get_report(repository_id: int = Path(gt=0, lt=2**63), job_id: UUID = Path(),
             'input_truncated': report.input_truncated, 'snapshot_partial': bool(snapshot.skipped_count),
             'input_tokens': report.input_tokens,
             'output_tokens': report.output_tokens, 'cost_microusd': report.cost_microusd,
+            'context_metadata': getattr(report, 'context_metadata', None),
             'created_at': report.created_at, **rendered}
     return result

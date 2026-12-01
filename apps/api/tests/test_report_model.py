@@ -104,6 +104,8 @@ def test_model_identity_and_timeout_are_fail_closed(monkeypatch):
         execute_model(model, request)
     with pytest.raises(ModelError):
         validate_draft(replace(ModelResult('{}'), input_tokens=-1), request)
+    with pytest.raises(ModelError, match='model_usage_invalid'):
+        validate_draft(replace(ModelResult('{}'), context_truncated=1), request)
 
 
 def test_contradictory_evidence_is_validated_and_kept_separate():

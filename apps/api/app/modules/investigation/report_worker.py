@@ -182,7 +182,7 @@ def process_report(job_id: str, factory=None, github=None, model=None):
                               for row in evidence]
             package = build_package(investigation_id=parent_id, repository_id=repo_id, issue_id=issue_id,
                 issue_number=issue_number, context=context, snapshot_id=snapshot_id, commit_sha=commit,
-                evidence=evidence)
+                evidence=evidence, repository_name=repo_name)
         # Reject known runtime credentials wherever they appear in the projection.
         # This does not detect arbitrary, unknown secrets embedded in public content.
         def contains_identifier(value, secret):
@@ -321,9 +321,22 @@ def process_report(job_id: str, factory=None, github=None, model=None):
             terminal(db, task, 'failed', 'report_exists')
             return
         report_class = InvestigationRealReport if real_selected else InvestigationReport
-        db.add(report_class(id=str(uuid4()), report_job_id=job_id, investigation_id=parent_id,
+        context_metadata = None
+        if model.provider == 'ollama':
+            context_metadata = {
+                'version': 'ollama-report-context-v1',
+                'input_token_estimate': usage.input_token_estimate,
+                'input_token_budget': usage.input_token_budget,
+                'output_token_reserve': usage.output_token_reserve,
+                'omitted_evidence_ids': list(usage.omitted_evidence_ids),
+            }
+        report_values = dict(id=str(uuid4()), report_job_id=job_id, investigation_id=parent_id,
             snapshot_id=snapshot_id, repository_id=repo_id, tenant_id=identity.tenant_id, commit_sha=commit,
             provider=model.provider, model=model.model, payload=draft, input_tokens=usage.input_tokens,
-            output_tokens=usage.output_tokens, cost_microusd=usage.cost_microusd, input_truncated=package.truncated))
+            output_tokens=usage.output_tokens, cost_microusd=usage.cost_microusd,
+            input_truncated=package.truncated or usage.context_truncated)
+        if report_class is InvestigationReport:
+            report_values['context_metadata'] = context_metadata
+        db.add(report_class(**report_values))
         terminal(db, task, 'completed', None)
     index_event('report_job_completed', job_id=job_id, repository_id=repo_id, snapshot_id=snapshot_id)

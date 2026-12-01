@@ -433,7 +433,7 @@ class InvestigationJob(Base):
     )
 
 
-# `create_all` is used only by isolated tests. Production uses migration 0024.
+# `create_all` is used only by isolated tests. Production uses the Alembic chain through 0025.
 # The version is selected at INSERT; immutable afterward to prevent a v2 job
 # from being downgraded into the legacy missing-manifest compatibility path.
 event.listen(InvestigationJob.__table__, 'after_create', DDL('''
@@ -712,6 +712,7 @@ class InvestigationReport(Base):
     output_tokens: Mapped[int | None] = mapped_column(Integer)
     cost_microusd: Mapped[int | None] = mapped_column(Integer)
     input_truncated: Mapped[bool] = mapped_column(Boolean)
+    context_metadata: Mapped[dict | None] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     __table_args__ = (
         ForeignKeyConstraint(["report_job_id", "investigation_id", "snapshot_id", "repository_id", "tenant_id"],
@@ -719,7 +720,9 @@ class InvestigationReport(Base):
             name="fk_report_job_full_owner"),
         UniqueConstraint("investigation_id", name="uq_report_investigation"),
         UniqueConstraint("report_job_id", name="uq_report_job"),
-        CheckConstraint("provider = 'mock' AND model = 'deterministic-v1'", name="ck_report_mock_provider"),
+        CheckConstraint("(provider = 'mock' AND model = 'deterministic-v1') OR "
+                        "(provider = 'ollama' AND model = 'qwen2.5-coder:7b')",
+                        name="ck_report_mock_provider"),
         CheckConstraint("(input_tokens IS NULL OR input_tokens >= 0) AND (output_tokens IS NULL OR output_tokens >= 0) AND (cost_microusd IS NULL OR cost_microusd >= 0)", name="ck_report_usage"),
     )
 
