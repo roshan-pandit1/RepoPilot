@@ -4,10 +4,10 @@ import { useEffect, useRef, useState } from "react";
 import type { Repository } from "@/lib/types";
 import { PatchProposals } from "@/components/patch-proposals";
 import { InvestigationController, safeCitation, safeIssueUrl, validIssueOrigin } from "@/lib/investigation-client";
-import type { Citation, Evidence, InvestigationView, IssueContext, IssueOrigin, Job, ReportEnvelope } from "@/lib/investigation-client";
+import type { Citation, ControlledReportCase, Evidence, InvestigationView, IssueContext, IssueOrigin, Job, ReportEnvelope } from "@/lib/investigation-client";
 
 const blank: InvestigationView = { context: null, job: null, evidence: null, report: null,
-  reportMissing: false, acceptedJobId: null, busy: "", error: "", notice: "" };
+  reportMissing: false, controlledPreview: null, acceptedJobId: null, busy: "", error: "", notice: "" };
 const label: Record<string, string> = { queued: "Queued", running: "Running", completed: "Completed",
   failed: "Failed", cancelled: "Cancelled or access denied" };
 const safeErrors: Record<string, string> = { repository_unavailable: "Repository access is unavailable.",
@@ -113,7 +113,8 @@ export function InvestigationReport({ envelope, repository }: { envelope: Report
   const report = envelope.report;
   return <section aria-label="Investigation report" className="rounded-xl border border-amber-400/30 bg-amber-950/30 p-4 sm:p-5">
     <p className="text-xs font-bold tracking-wide text-amber-200">{report.provider === "mock"
-      ? "MOCK REPORT — DEMONSTRATION ONLY" : report.provider === "ollama"
+      ? "MOCK REPORT — DEMONSTRATION ONLY" : report.context_metadata?.execution_mode === "controlled"
+        ? "CONTROLLED TEST RESPONSE — NO MODEL INFERENCE" : report.provider === "ollama"
         ? "LOCAL MODEL REPORT — HUMAN REVIEW REQUIRED" : "MODEL-GENERATED REPORT — HUMAN REVIEW REQUIRED"}</p>
     <h3 className="mt-2 text-lg font-semibold">Investigation report</h3>
     <p className="mt-1 text-xs text-muted">{report.provider} · {report.model} · {date(report.created_at)}</p>
@@ -289,11 +290,13 @@ export function InvestigationHistory({ repository, onOpen, disabled = false }: {
   </section>;
 }
 
-export function InvestigationWorkspace({ repository, selectedIssue }: { repository: Repository; selectedIssue?: { number: number } }) {
+export function InvestigationWorkspace({ repository, selectedIssue, controlledReports = false }: {
+  repository: Repository; selectedIssue?: { number: number }; controlledReports?: boolean }) {
   const controller = useRef<InvestigationController | null>(null);
   const [view, setView] = useState<InvestigationView>(blank);
   const [issue, setIssue] = useState("");
   const [jobId, setJobId] = useState("");
+  const [controlledCase, setControlledCase] = useState<ControlledReportCase>("exact_function");
   useEffect(() => {
     const instance = new InvestigationController({ id: repository.id, full_name: repository.full_name, enabled: repository.enabled });
     controller.current = instance;
@@ -348,7 +351,27 @@ export function InvestigationWorkspace({ repository, selectedIssue }: { reposito
             key={view.job.job_id} repositoryId={repository.id} jobId={view.job.job_id}
             snapshotId={view.job.snapshot_id} commit={view.job.commit_sha} />}
           {view.reportMissing && !view.job.issue_origin && <div className="rounded-xl border border-edge p-4"><p className="text-sm text-muted">No report has been generated for this investigation.</p>
-            <button className="button mt-3" disabled={!!view.busy} onClick={() => { void controller.current?.generateReport(); }}>{view.busy === "report" ? "Submitting…" : "Generate report"}</button></div>}
+            <button className="button mt-3" disabled={!!view.busy} onClick={() => { void controller.current?.generateReport(); }}>{view.busy === "report" ? "Submitting…" : "Generate report"}</button>
+            {controlledReports && <div className="mt-4 border-t border-edge pt-4">
+              <p className="text-sm font-medium">Controlled synthetic report test</p>
+              <p className="mt-1 text-xs text-muted">This uses a fixed test response. No model inference occurs.</p>
+              <label className="mt-2 block text-sm">Synthetic case
+                <select aria-label="Synthetic case" className="ml-2 rounded border border-edge px-2 py-1" value={controlledCase} disabled={!!view.busy}
+                  onChange={event => { setControlledCase(event.target.value as ControlledReportCase); controller.current?.clearControlledPreview(); }}>
+                  <option value="exact_function">Known synthetic defect</option>
+                  <option value="ambiguous">Competing explanations</option>
+                  <option value="no_evidence">Insufficient evidence</option>
+                </select>
+              </label>
+              <button type="button" className="button mt-2" disabled={!!view.busy}
+                onClick={() => { void controller.current?.previewControlled(controlledCase); }}>Preview controlled report</button>
+              {view.controlledPreview && <div className="mt-3 text-xs text-muted">
+                <p>Request SHA-256: <code className="break-all">{view.controlledPreview.requestSha256}</code></p>
+                <button type="button" className="button mt-2" disabled={!!view.busy}
+                  onClick={() => { void controller.current?.confirmControlled(); }}>Confirm controlled report</button>
+              </div>}
+            </div>}
+          </div>}
         </>}
       </>}
     </div>}

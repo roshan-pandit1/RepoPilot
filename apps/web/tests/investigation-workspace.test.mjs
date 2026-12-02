@@ -238,6 +238,67 @@ test("repeated report clicks make one request while the first is pending", async
   assert.equal(posts, 1); release(); await first; c.dispose();
 });
 
+test("a controlled Ollama report submission accepts the selected provider", async () => {
+  const api = backend({ reportValue: null }); let submitted = false;
+  const fetch = async (url, options) => {
+    if (url.endsWith("/report") && options.method === "POST") {
+      submitted = true;
+      return Response.json({ report_job_id: reportJob, status: "queued", provider: "ollama" }, { status: 202 });
+    }
+    if (url.endsWith("/report") && submitted)
+      return Response.json({ report_job_id: reportJob, status: "running", attempts: 1, error_code: null, report: null });
+    return api.fetch(url, options);
+  };
+  const c = new InvestigationController(repository, fetch, new FakeClock());
+  await c.loadIssue("5"); await c.openJob(jobId); await c.generateReport();
+  assert.equal(submitted, true); assert.equal(c.state.report.status, "running");
+  assert.equal(c.state.error, ""); c.dispose();
+});
+
+test("controlled preview requires an explicit confirmation bound to its job and digest", async () => {
+  const api = backend({ reportValue: null });
+  const calls = []; let accepted = false;
+  const fetch = async (url, options) => {
+    if (url.endsWith("/report") && options.method === "POST") {
+      const body = JSON.parse(options.body); calls.push(body);
+      if (body.action === "preview") return Response.json({ provider: "controlled", case_id: body.case_id,
+        request_sha256: "a".repeat(64), message: "Controlled synthetic test response; no model inference will occur." }, { status: 202 });
+      accepted = true;
+      return Response.json({ report_job_id: reportJob, status: "queued", provider: "controlled" }, { status: 202 });
+    }
+    if (url.endsWith("/report") && accepted)
+      return Response.json({ report_job_id: reportJob, status: "running", attempts: 1, error_code: null, report: null });
+    return api.fetch(url, options);
+  };
+  const c = new InvestigationController(repository, fetch, new FakeClock());
+  await c.loadIssue("5"); await c.openJob(jobId);
+  await c.confirmControlled(); assert.equal(calls.length, 0);
+  await c.previewControlled("exact_function");
+  assert.equal(c.state.controlledPreview.requestSha256, "a".repeat(64));
+  assert.deepEqual(calls[0], { action: "preview", case_id: "exact_function" });
+  await c.confirmControlled();
+  assert.deepEqual(calls[1], { action: "confirm", case_id: "exact_function", request_sha256: "a".repeat(64) });
+  assert.equal(c.state.report.status, "running");
+  assert.equal(c.state.controlledPreview, null); c.dispose();
+});
+
+test("controlled preview rejects malformed response and does not issue confirmation", async () => {
+  const api = backend({ reportValue: null }); let posts = 0;
+  const fetch = async (url, options) => {
+    if (url.endsWith("/report") && options.method === "POST") {
+      posts++;
+      return Response.json({ provider: "controlled", case_id: "exact_function", request_sha256: "bad",
+        message: "Controlled synthetic test response; no model inference will occur." }, { status: 202 });
+    }
+    return api.fetch(url, options);
+  };
+  const c = new InvestigationController(repository, fetch, new FakeClock());
+  await c.loadIssue("5"); await c.openJob(jobId); await c.previewControlled("exact_function");
+  assert.equal(c.state.controlledPreview, null);
+  assert.equal(c.state.error, "Invalid controlled report preview.");
+  await c.confirmControlled(); assert.equal(posts, 1); c.dispose();
+});
+
 test("revoked access and expired sessions clear cached content", async () => {
   const api = backend(); const timer = new FakeClock(); let revoked = false;
   const fetch = async (url, options) => revoked && url.includes("/evidence") ? Response.json({}, { status: 404 }) : api.fetch(url, options);
@@ -340,7 +401,24 @@ test("local reports require bounded context metadata and display omissions", asy
   assert.match(html, /did not include 1 evidence range/);
   c.dispose();
 
-  for (const metadata of [null, { ...local.report.context_metadata, omitted_evidence_ids: [chunk, chunk] },
+  const legacy = structuredClone(local);
+  legacy.report.context_metadata.execution_mode = null;
+  const legacyController = new InvestigationController(repository, backend({ reportValue: legacy }).fetch, new FakeClock());
+  await legacyController.loadIssue("5"); await legacyController.openJob(jobId);
+  assert.equal(legacyController.state.report.report.provider, "ollama"); legacyController.dispose();
+
+  const controlled = structuredClone(local);
+  controlled.report.context_metadata.execution_mode = "controlled";
+  controlled.report.disclaimer = "Controlled synthetic test response; no model inference was performed.";
+  const controlledController = new InvestigationController(repository, backend({ reportValue: controlled }).fetch, new FakeClock());
+  await controlledController.loadIssue("5"); await controlledController.openJob(jobId);
+  const controlledHtml = render(views.InvestigationReport, { envelope: controlledController.state.report, repository });
+  assert.match(controlledHtml, /CONTROLLED TEST RESPONSE — NO MODEL INFERENCE/);
+  assert.match(controlledHtml, /no model inference was performed/);
+  controlledController.dispose();
+
+  for (const metadata of [null, { ...local.report.context_metadata, execution_mode: "actual" },
+    { ...local.report.context_metadata, omitted_evidence_ids: [chunk, chunk] },
     { ...local.report.context_metadata, input_token_estimate: 4097 }]) {
     const invalid = { ...local, report: { ...local.report, context_metadata: metadata } };
     const other = new InvestigationController(repository, backend({ reportValue: invalid }).fetch, new FakeClock());

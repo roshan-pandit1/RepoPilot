@@ -26,7 +26,8 @@ export type Citation = { chunk_id: string; snapshot_id: string; commit_sha: stri
 export type Hypothesis = { title: string; explanation: string; observations: string[]; missing_or_contradictory: string[];
   evidence: Citation[]; contradictory_evidence: Citation[]; support_status: "speculative" | "unsupported"; uncertainty: "high" };
 export type ReportContextMetadata = { version: "ollama-report-context-v1"; input_token_estimate: number;
-  input_token_budget: 4096; output_token_reserve: 1024; omitted_evidence_ids: string[] };
+  input_token_budget: 4096; output_token_reserve: 1024; omitted_evidence_ids: string[];
+  execution_mode?: "controlled" | null };
 export type Report = { investigation_id: string; repository_id: string; issue_id: string; issue_number: number;
   snapshot_id: string; commit_sha: string; provider: "mock" | "openai" | "ollama";
   model: "deterministic-v1" | "gpt-5.6-terra" | "qwen2.5-coder:7b"; status: "completed";
@@ -35,8 +36,11 @@ export type Report = { investigation_id: string; repository_id: string; issue_id
   context_metadata: ReportContextMetadata | null; created_at: string };
 export type ReportEnvelope = { report_job_id: string; status: JobState; attempts: number;
   error_code: string | null; report: Report | null };
+export type ControlledReportCase = "exact_function" | "ambiguous" | "no_evidence";
+export type ControlledReportPreview = { caseId: ControlledReportCase; requestSha256: string; jobId: string };
 export type InvestigationView = { context: IssueContext | null; job: Job | null; evidence: Evidence | null;
-  report: ReportEnvelope | null; reportMissing: boolean; acceptedJobId: string | null; busy: string; error: string; notice: string };
+  report: ReportEnvelope | null; reportMissing: boolean; controlledPreview: ControlledReportPreview | null;
+  acceptedJobId: string | null; busy: string; error: string; notice: string };
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const commit = /^[0-9a-f]{40}$/;
@@ -186,6 +190,7 @@ function reportResponse(value: unknown, job: Job, context: IssueContext, evidenc
   // for legacy providers while still requiring it for local model reports.
   const metadata = r.context_metadata ?? null;
   if (metadata !== null && (!object(metadata) || metadata.version !== "ollama-report-context-v1" ||
+      !(metadata.execution_mode === undefined || metadata.execution_mode === null || metadata.execution_mode === "controlled") ||
       !number(metadata.input_token_estimate, 0, 4096) || metadata.input_token_budget !== 4096 ||
       metadata.output_token_reserve !== 1024 || !Array.isArray(metadata.omitted_evidence_ids) ||
       metadata.omitted_evidence_ids.length > 30 || !metadata.omitted_evidence_ids.every(validId) ||
@@ -220,7 +225,7 @@ type Timer = ReturnType<typeof setTimeout>;
 type Clock = { setTimeout: (callback: () => void, ms: number) => Timer; clearTimeout: (id: Timer) => void };
 const clock: Clock = { setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: id => clearTimeout(id) };
 const initial = (): InvestigationView => ({ context: null, job: null, evidence: null, report: null,
-  reportMissing: false, acceptedJobId: null, busy: "", error: "", notice: "" });
+  reportMissing: false, controlledPreview: null, acceptedJobId: null, busy: "", error: "", notice: "" });
 
 export class InvestigationController {
   state: InvestigationView = initial();
@@ -266,11 +271,12 @@ export class InvestigationController {
     const id = this.timer.setTimeout(() => { this.timers.delete(id); this.scheduled = null; callback(); }, ms);
     this.scheduled = id; this.timers.add(id);
   }
-  private async request(url: string, method = "GET", headers?: Record<string, string>): Promise<unknown> {
+  private async request(url: string, method = "GET", headers?: Record<string, string>, body?: string): Promise<unknown> {
     const controller = new AbortController(); this.controllers.add(controller);
     const timeout = this.timer.setTimeout(() => controller.abort(), 20000);
     try {
-      const response = await this.fetcher(url, { method, cache: "no-store", signal: controller.signal, ...(headers ? { headers } : {}) });
+      const response = await this.fetcher(url, { method, cache: "no-store", signal: controller.signal,
+        ...(headers ? { headers } : {}), ...(body !== undefined ? { body } : {}) });
       if (!response.ok) throw new RequestFailure(response.status);
       return await response.json();
     } finally { this.timer.clearTimeout(timeout); this.controllers.delete(controller); }
@@ -279,7 +285,7 @@ export class InvestigationController {
     if (epoch !== this.epoch || this.disposed) return;
     const safe = new Set(["Invalid issue context response.", "Invalid investigation status response.", "Invalid evidence response.",
       "Invalid report response.", "Invalid report context metadata.", "Invalid report citation.",
-      "Invalid submission response.", "Invalid report submission response."]);
+      "Invalid submission response.", "Invalid report submission response.", "Invalid controlled report preview."]);
     const message = error instanceof RequestFailure ? error.message : error instanceof Error && error.name === "AbortError" ?
       "Request timed out. Please try again." : error instanceof Error && safe.has(error.message) ? error.message : "Request unavailable. Please try again.";
     // On any inability to revalidate, remove cached issue and source/report content.
@@ -339,7 +345,7 @@ export class InvestigationController {
   async openJob(id: string) {
     if (!this.state.context) { this.update({ error: "Load the issue before opening an investigation." }); return; }
     if (!uuid.test(id)) { this.update({ error: "Enter a valid investigation job ID." }); return; }
-    this.cancel(); const epoch = this.epoch; this.jobPolls = 0; this.accessChecks = 0; this.update({ job: null, evidence: null, report: null,
+    this.cancel(); const epoch = this.epoch; this.jobPolls = 0; this.accessChecks = 0; this.update({ job: null, evidence: null, report: null, controlledPreview: null,
       reportMissing: false, acceptedJobId: id, busy: "job", error: "", notice: "" });
     await this.loadJob(id, epoch);
   }
@@ -427,8 +433,41 @@ export class InvestigationController {
     this.cancel(); this.submitting = true; const epoch = this.epoch; this.update({ busy: "report", error: "" });
     try {
       const value = await this.request(`/api/investigations/${this.repo.id}/jobs/${job.job_id}/report`, "POST");
-      if (!object(value) || !validId(value.report_job_id) || !text(value.status, 20) || !states.has(value.status) || !["mock", "openai"].includes(value.provider as string)) throw new Error("Invalid report submission response.");
+      if (!object(value) || !validId(value.report_job_id) || !text(value.status, 20) || !states.has(value.status) || !["mock", "openai", "ollama", "controlled"].includes(value.provider as string)) throw new Error("Invalid report submission response.");
       if (epoch === this.epoch) { this.reportPolls = 0; await this.loadResults(epoch, true); }
+    } catch (error) { this.failed(error, epoch); }
+    finally { if (epoch === this.epoch) this.submitting = false; }
+  }
+  clearControlledPreview() { this.update({ controlledPreview: null }); }
+  async previewControlled(caseId: ControlledReportCase) {
+    const job = this.state.job;
+    if (!job || job.status !== "completed" || job.operation !== "code_evidence" || !this.state.evidence ||
+        !this.state.reportMissing || this.submitting || !["exact_function", "ambiguous", "no_evidence"].includes(caseId)) return;
+    this.cancel(); this.submitting = true; const epoch = this.epoch;
+    this.update({ busy: "report", error: "", controlledPreview: null });
+    try {
+      const body = JSON.stringify({ action: "preview", case_id: caseId });
+      const value = await this.request(`/api/investigations/${this.repo.id}/jobs/${job.job_id}/report`, "POST",
+        { "content-type": "application/json" }, body);
+      if (!object(value) || value.provider !== "controlled" || value.case_id !== caseId ||
+          typeof value.request_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(value.request_sha256) ||
+          value.message !== "Controlled synthetic test response; no model inference will occur.") throw new Error("Invalid controlled report preview.");
+      if (epoch === this.epoch) this.update({ busy: "", controlledPreview: { caseId, requestSha256: value.request_sha256, jobId: job.job_id } });
+    } catch (error) { this.failed(error, epoch); }
+    finally { if (epoch === this.epoch) this.submitting = false; }
+  }
+  async confirmControlled() {
+    const job = this.state.job, preview = this.state.controlledPreview;
+    if (!job || !preview || preview.jobId !== job.job_id || job.status !== "completed" ||
+        !this.state.evidence || !this.state.reportMissing || this.submitting) return;
+    this.cancel(); this.submitting = true; const epoch = this.epoch; this.update({ busy: "report", error: "" });
+    try {
+      const body = JSON.stringify({ action: "confirm", case_id: preview.caseId, request_sha256: preview.requestSha256 });
+      const value = await this.request(`/api/investigations/${this.repo.id}/jobs/${job.job_id}/report`, "POST",
+        { "content-type": "application/json" }, body);
+      if (!object(value) || !validId(value.report_job_id) || !text(value.status, 20) || !states.has(value.status) ||
+          value.provider !== "controlled") throw new Error("Invalid report submission response.");
+      if (epoch === this.epoch) { this.update({ controlledPreview: null }); this.reportPolls = 0; await this.loadResults(epoch, true); }
     } catch (error) { this.failed(error, epoch); }
     finally { if (epoch === this.epoch) this.submitting = false; }
   }

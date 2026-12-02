@@ -1,15 +1,16 @@
 """Explicit report requests and authorized read-only report access."""
 from datetime import datetime
+import json
 import re
 from typing import Literal
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Request
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.domain.models import (AuthSession, Installation, InstallationGuard, InvestigationExperiment, InvestigationJob,
+from app.domain.models import (AuthSession, Installation, InstallationGuard, InvestigationControlledReportApproval, InvestigationExperiment, InvestigationJob,
                                InvestigationProviderSelection, InvestigationRealReport, InvestigationReport, InvestigationReportJob, InvestigationReportOutbox,
                                Membership, Repository, RepositoryGuard, now)
 from app.infra.database import get_db
@@ -56,6 +57,7 @@ class ReportContextMetadata(BaseModel):
     input_token_budget: Literal[4096]
     output_token_reserve: Literal[1024]
     omitted_evidence_ids: list[str] = Field(max_length=30)
+    execution_mode: Literal['controlled'] | None = None
 
     @field_validator('omitted_evidence_ids')
     @classmethod
@@ -113,6 +115,61 @@ class ReportEnvelope(BaseModel):
     report: ReportView | None
 
 
+class ControlledReportAction(BaseModel):
+    """Two-step consent for deterministic test responses only."""
+    model_config = ConfigDict(extra='forbid')
+    action: Literal['preview', 'confirm']
+    case_id: Literal['exact_function', 'ambiguous', 'no_evidence']
+    request_sha256: str | None = Field(default=None, pattern=r'^[0-9a-f]{64}$')
+
+
+async def bounded_report_body(request: Request) -> ControlledReportAction | None:
+    """Bound streamed report input before parsing; legacy provider metadata is ignored."""
+    content_length = request.headers.get('content-length')
+    if content_length is not None:
+        try:
+            length = int(content_length)
+            if length < 0:
+                raise ValueError
+        except ValueError:
+            raise HTTPException(400, 'Invalid request length') from None
+        if length > 512:
+            raise HTTPException(413, 'Report request too large')
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(chunk) > 512 - len(raw):
+            raise HTTPException(413, 'Report request too large')
+        raw.extend(chunk)
+    if not raw:
+        return None
+    def unique_keys(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError('duplicate key')
+            result[key] = value
+        return result
+    try:
+        body = json.loads(raw, object_pairs_hook=unique_keys,
+                          parse_constant=lambda _: (_ for _ in ()).throw(ValueError('invalid number')))
+    except (UnicodeError, ValueError, RecursionError):
+        raise HTTPException(422, 'Invalid report request') from None
+    if isinstance(body, dict):
+        provider, model = body.get('provider'), body.get('model')
+        if ((isinstance(provider, str) and provider.strip().casefold() == 'ollama')
+                or (isinstance(model, str) and model.strip().casefold() == 'qwen2.5-coder:7b')):
+            raise HTTPException(422, 'Local provider selection is unavailable')
+    # The original route ignored client provider metadata. Preserve that legacy
+    # contract while strictly validating any request that asks for test controls.
+    if (isinstance(body, dict) and ({'action', 'case_id', 'request_sha256'} & body.keys()
+                                   or body.get('provider') == 'controlled')):
+        try:
+            return ControlledReportAction.model_validate(body)
+        except ValidationError:
+            raise HTTPException(422, 'Invalid controlled report request') from None
+    return None
+
+
 def parent_and_snapshot(db, repository_id, job_id, identity, name, *, lock_snapshot=False, allow_historical=False):
     parent = db.scalar(select(InvestigationJob).where(InvestigationJob.id == str(job_id),
         InvestigationJob.repository_id == repository_id, InvestigationJob.tenant_id == identity.tenant_id,
@@ -161,11 +218,35 @@ def lock_report_read_access(db, repository_id, identity, name):
 
 @router.post('/{repository_id}/investigations/{job_id}/report', status_code=202)
 def request_report(request: Request, repository_id: int = Path(gt=0, lt=2**63), job_id: UUID = Path(),
-                   identity: Principal = Depends(principal), db: Session = Depends(get_db),
+                   identity: Principal = Depends(principal), body: ControlledReportAction | None = Depends(bounded_report_body),
+                   db: Session = Depends(get_db),
                    github: GitHubClient = Depends(get_github_client)):
     require_csrf(request, identity, db)
     db.rollback()  # Never hold the CSRF row lock during GitHub authorization.
     name = authorize(repository_id, identity, db, github)
+    if body is not None:
+        from app.modules.investigation.controlled_report import CASES, enabled
+        if not enabled(get_settings()):
+            raise HTTPException(404, 'Controlled report mode is unavailable')
+        prior = db.scalar(select(InvestigationJob).where(InvestigationJob.id == str(job_id),
+            InvestigationJob.repository_id == repository_id, InvestigationJob.tenant_id == identity.tenant_id,
+            InvestigationJob.user_id == identity.user_id))
+        if not prior:
+            raise HTTPException(404, 'Investigation not found')
+        expected_issue = (prior.issue_id, prior.issue_number, utc(prior.issue_updated_at))
+        db.rollback()
+        from app.modules.github.client import GitHubFailure
+        from app.modules.github.issue_context import IssueData
+        try:
+            raw_issue = github.issue(identity.token, name, expected_issue[1])
+            issue = IssueData.model_validate(raw_issue)
+        except (GitHubFailure, ValidationError, TypeError, ValueError):
+            raise HTTPException(409, 'Synthetic issue is unavailable') from None
+        title, issue_body = CASES[body.case_id]
+        if (issue.id != expected_issue[0] or issue.number != expected_issue[1]
+                or utc(issue.updated_at) != expected_issue[2] or issue.title != title
+                or (issue.body or '') != issue_body or issue.labels or issue.comments != 0):
+            raise HTTPException(409, 'Synthetic issue does not match the selected case')
     require_csrf(request, identity, db)
     repo = db.scalar(select(Repository).where(Repository.id == repository_id,
                      Repository.tenant_id == identity.tenant_id))
@@ -191,8 +272,37 @@ def request_report(request: Request, repository_id: int = Path(gt=0, lt=2**63), 
     except ModelError:
         raise HTTPException(409, 'Evidence is unavailable') from None
     task = db.scalar(select(InvestigationReportJob).where(InvestigationReportJob.investigation_id == parent.id))
+    settings = get_settings()
+    if body is not None:
+        from hmac import compare_digest
+        from app.modules.investigation.controlled_report import enabled, scope
+        if not enabled(settings):
+            raise HTTPException(404, 'Controlled report mode is unavailable')
+        if task:
+            existing = db.get(InvestigationControlledReportApproval, task.id)
+            if not existing or existing.identity.get('case_id') != body.case_id:
+                raise HTTPException(409, 'A different report was already requested')
+            if body.action == 'confirm' and (not body.request_sha256
+                    or not compare_digest(existing.request_sha256, body.request_sha256)):
+                raise HTTPException(409, 'Controlled report confirmation changed')
+            result = {'report_job_id': task.id, 'status': task.status, 'provider': 'controlled'}
+            db.commit()
+            return result
+        try:
+            local_identity, _ = scope(db, parent, snapshot, body.case_id, identity.tenant_id)
+        except ModelError:
+            raise HTTPException(409, 'Synthetic fixture is unavailable') from None
+        if body.action == 'preview':
+            if body.request_sha256 is not None:
+                raise HTTPException(422, 'Preview does not accept confirmation')
+            result = {'provider': 'controlled', 'case_id': body.case_id,
+                'request_sha256': local_identity['request_sha256'],
+                'message': 'Controlled synthetic test response; no model inference will occur.'}
+            db.commit()
+            return result
+        if not body.request_sha256 or not compare_digest(local_identity['request_sha256'], body.request_sha256):
+            raise HTTPException(409, 'Controlled report confirmation changed')
     if not task:
-        settings = get_settings()
         if settings.investigation_provider == 'openai':
             if not real_provider_enabled(settings):
                 raise HTTPException(503, 'Real report generation is disabled')
@@ -201,15 +311,28 @@ def request_report(request: Request, repository_id: int = Path(gt=0, lt=2**63), 
                 raise HTTPException(503, 'Real report experiment is unavailable')
         task = InvestigationReportJob(id=str(uuid4()), investigation_id=parent.id, snapshot_id=snapshot.id,
             repository_id=repository_id, tenant_id=identity.tenant_id, user_id=identity.user_id,
-            session_hash=identity.session_hash)
+            session_hash=identity.session_hash, controlled_selection=body is not None)
         db.add(task)
         db.flush()
+        if body is not None:
+            from datetime import datetime
+            from app.modules.investigation.controlled_report import approve
+            try:
+                approve(settings, local_identity)
+            except ModelError:
+                raise HTTPException(503, 'Controlled report approval is unavailable') from None
+            db.add(InvestigationControlledReportApproval(job_id=task.id, repository_id=repository_id,
+                tenant_id=identity.tenant_id, user_id=identity.user_id, session_hash=identity.session_hash,
+                identity=local_identity, request_sha256=local_identity['request_sha256'],
+                expires_at=datetime.fromisoformat(local_identity['expires_at'])))
         if settings.investigation_provider == 'openai':
             db.add(InvestigationProviderSelection(job_id=task.id, repository_id=repository_id,
                 tenant_id=identity.tenant_id, experiment_id=exp.id))
         db.add(InvestigationReportOutbox(job_id=task.id, repository_id=repository_id, tenant_id=identity.tenant_id))
     selection = db.get(InvestigationProviderSelection, task.id)
-    result = {'report_job_id': task.id, 'status': task.status, 'provider': 'openai' if selection else 'mock'}
+    controlled = task.controlled_selection
+    result = {'report_job_id': task.id, 'status': task.status,
+              'provider': 'controlled' if controlled else 'openai' if selection else 'mock'}
     db.commit()
     return result
 
@@ -250,7 +373,9 @@ def get_report(repository_id: int = Path(gt=0, lt=2**63), job_id: UUID = Path(),
         result['report'] = {'investigation_id': parent.id, 'repository_id': str(repository_id),
             'issue_id': str(parent.issue_id), 'issue_number': parent.issue_number, 'snapshot_id': snapshot.id,
             'commit_sha': snapshot.commit_sha, 'provider': report.provider, 'model': report.model, 'status': 'completed',
-            'disclaimer': ('Deterministic mock output; not AI reasoning or a diagnosis.' if report.provider == 'mock'
+            'disclaimer': ('Controlled synthetic test response; no model inference was performed.'
+                           if getattr(report, 'context_metadata', None) and report.context_metadata.get('execution_mode') == 'controlled'
+                           else 'Deterministic mock output; not AI reasoning or a diagnosis.' if report.provider == 'mock'
                            else 'Model-generated possibilities require human review; they are not verified diagnoses.'),
             'input_truncated': report.input_truncated, 'snapshot_partial': bool(snapshot.skipped_count),
             'input_tokens': report.input_tokens,

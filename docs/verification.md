@@ -1,5 +1,16 @@
 # Verification record
 
+## Phase 4A.2 controlled report qualification
+
+The current controlled-report test path, supported-Node frontend checks,
+PostgreSQL regressions, browser evidence, runtime signature failure and
+remaining inference gates are recorded in
+[Phase 4A.2 local report stabilization](phase4a2-local-report-stabilization.md).
+Docker Desktop was unavailable during this run; the previously retained
+qualification container and volume could not be inspected. No model inference
+was performed, and the controlled test path is not an actual local-provider
+approval path.
+
 ## Orbital background frontend check
 
 The decorative canvas uses deterministic orbital strands and respects reduced motion and

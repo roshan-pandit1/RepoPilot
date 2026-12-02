@@ -178,7 +178,7 @@ test("report proxy forwards only validated paths and preserves authentication an
   const fetch = async (url, options) => { calls.push({ url, options }); return Response.json({ status: "queued" }, { status: 202 }); };
   const helper = load("lib/investigation-proxy.ts", { "server-only": {} }, fetch);
   const route = load("app/api/investigations/[repository]/jobs/[job]/report/route.ts",
-    { "@/lib/investigation-proxy": helper }, fetch);
+    { "@/lib/investigation-proxy": helper, "@/lib/server-api": { controlledReportEnabled: () => false } }, fetch);
   const id = "00000000-0000-4000-8000-000000000000";
   const context = { params: Promise.resolve({ repository: "902", job: id }) };
   const response = await route.POST(new Request("http://web", { method: "POST", headers: {
@@ -190,6 +190,33 @@ test("report proxy forwards only validated paths and preserves authentication an
   assert.doesNotMatch(await response.text(), /fixture|csrf/);
   const bad = await route.GET(new Request("http://web"), { params: Promise.resolve({ repository: "x", job: id }) });
   assert.equal(bad.status, 422); assert.equal(calls.length, 1);
+});
+
+test("controlled report proxy is test gated, bounded and validates the confirmation shape", async () => {
+  const calls = [];
+  const fetch = async (url, options) => { calls.push({ url, options }); return Response.json({ status: "queued" }, { status: 202 }); };
+  const helper = load("lib/investigation-proxy.ts", { "server-only": {} }, fetch);
+  let enabled = false;
+  const route = load("app/api/investigations/[repository]/jobs/[job]/report/route.ts",
+    { "@/lib/investigation-proxy": helper, "@/lib/server-api": { controlledReportEnabled: () => enabled } }, fetch);
+  const id = "11111111-1111-4111-8111-111111111111";
+  const context = { params: Promise.resolve({ repository: "902", job: id }) };
+  const req = value => new Request("http://web", { method: "POST", headers: {
+    cookie: "rp_session=fixture; rp_csrf=check", origin: "http://web", "content-type": "application/json" },
+    body: JSON.stringify(value) });
+  assert.equal((await route.POST(req({ action: "preview", case_id: "exact_function" }), context)).status, 404);
+  enabled = true;
+  const preview = { action: "preview", case_id: "exact_function" };
+  assert.equal((await route.POST(req(preview), context)).status, 202);
+  assert.equal(calls[0].options.body, JSON.stringify(preview));
+  assert.equal(calls[0].options.headers["x-csrf-token"], "check");
+  const confirm = { action: "confirm", case_id: "exact_function", request_sha256: "a".repeat(64) };
+  assert.equal((await route.POST(req(confirm), context)).status, 202);
+  assert.equal(calls[1].options.body, JSON.stringify(confirm));
+  for (const bad of [{ ...preview, extra: "x" }, { ...confirm, request_sha256: "0" },
+    { ...preview, case_id: "other" }, { ...preview, extra: "x".repeat(600) }])
+    assert.equal((await route.POST(req(bad), context)).status, 422);
+  assert.equal(calls.length, 2);
 });
 
 

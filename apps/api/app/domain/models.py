@@ -599,6 +599,7 @@ class InvestigationReportJob(Base):
     tenant_id: Mapped[int] = mapped_column(Integer)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
     session_hash: Mapped[str] = mapped_column(ForeignKey("auth_sessions.id_hash"))
+    controlled_selection: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text('false'))
     status: Mapped[str] = mapped_column(String(20), default="queued")
     attempts: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
@@ -633,6 +634,26 @@ class InvestigationReportOutbox(Base):
             name="fk_report_outbox_owner"),
         CheckConstraint("status IN ('pending', 'processed') AND attempts >= 0", name="ck_report_outbox_status"),
         Index("ix_report_outbox_dispatch", "status", "next_dispatch_at"),
+    )
+
+
+class InvestigationControlledReportApproval(Base):
+    """Explicit test-only consent, bound to one authenticated report job."""
+    __tablename__ = "investigation_controlled_report_approvals"
+    job_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    repository_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    tenant_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)
+    session_hash: Mapped[str] = mapped_column(ForeignKey("auth_sessions.id_hash"), nullable=False)
+    identity: Mapped[dict] = mapped_column(JSON, nullable=False)
+    request_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    __table_args__ = (
+        ForeignKeyConstraint(["job_id", "repository_id", "tenant_id"],
+            ["investigation_report_jobs.id", "investigation_report_jobs.repository_id", "investigation_report_jobs.tenant_id"],
+            name="fk_controlled_report_job_owner"),
+        CheckConstraint("length(request_sha256) = 64", name="ck_controlled_report_request_sha256"),
     )
 
 

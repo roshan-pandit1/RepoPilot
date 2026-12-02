@@ -14,7 +14,7 @@ from urllib.parse import unquote, urlsplit
 
 from app.core.config import get_settings
 from app.core.index_logging import index_event
-from app.domain.models import (AuthSession, CodeSnapshot, Installation, InvestigationExperiment, InvestigationJob, InvestigationReport,
+from app.domain.models import (AuthSession, CodeSnapshot, Installation, InvestigationControlledReportApproval, InvestigationExperiment, InvestigationJob, InvestigationReport,
     InvestigationProviderSelection, InvestigationRealReport, InvestigationReportJob,
     InvestigationReportOutbox, Membership, Repository, User, now)
 from app.infra.database import get_session_factory
@@ -88,6 +88,15 @@ def process_report(job_id: str, factory=None, github=None, model=None):
         repo_id, repo_name, installation_id = repo.id, repo.full_name, installation.id
         parent_id, snapshot_id, commit = parent.id, snapshot.id, snapshot.commit_sha
         selection = db.get(InvestigationProviderSelection, task.id)
+        controlled_approval = db.get(InvestigationControlledReportApproval, task.id)
+        controlled_selected = task.controlled_selection
+        controlled_identity = controlled_approval.identity if controlled_approval else None
+        if (controlled_selected != bool(controlled_approval)
+                or controlled_approval and (selection or controlled_approval.tenant_id != task.tenant_id
+                or controlled_approval.repository_id != task.repository_id or controlled_approval.user_id != task.user_id
+                or controlled_approval.session_hash != task.session_hash)):
+            terminal(db, task, 'failed', 'model_not_enabled')
+            return
         real_selected = bool(selection)
         if selection and (selection.tenant_id != task.tenant_id or selection.repository_id != task.repository_id):
             terminal(db, task, 'failed', 'model_not_enabled')
@@ -100,6 +109,11 @@ def process_report(job_id: str, factory=None, github=None, model=None):
         task.status, task.lease_token = 'running', lease
         task.started_at = task.started_at or now()
         task.updated_at, task.lease_expires_at = now(), now() + timedelta(seconds=240)
+        if controlled_selected:
+            from types import SimpleNamespace
+            controlled_task = SimpleNamespace(id=task.id, user_id=task.user_id, tenant_id=task.tenant_id,
+                repository_id=task.repository_id, session_hash=task.session_hash, investigation_id=task.investigation_id,
+                snapshot_id=task.snapshot_id, lease_token=lease)
     index_event('report_job_claimed', job_id=job_id, repository_id=repo_id, snapshot_id=snapshot_id)
 
     def fail(state, code):
@@ -155,8 +169,10 @@ def process_report(job_id: str, factory=None, github=None, model=None):
                 raise ModelError('model_not_enabled')
             if not isinstance(model, OpenAIInvestigationModel):
                 raise ModelError('model_not_enabled')
-        else:
+        elif not controlled_selected:
             model = model or get_investigation_model()
+        elif model is not None:
+            raise ModelError('model_not_enabled')
         if not check_remote():
             fail('cancelled', 'repository_unavailable')
             return
@@ -216,6 +232,13 @@ def process_report(job_id: str, factory=None, github=None, model=None):
                               row['citation'], row['fingerprint']) for row in current]
             if current_state != evidence_state:
                 raise ModelError('evidence_unavailable')
+        if controlled_selected:
+            from app.modules.investigation.controlled_report import worker_model
+            from app.modules.investigation.ollama_report_provider import _payload, fit_local_context
+            from app.modules.investigation.report_model import model_request
+            fitted, _, _ = fit_local_context(model_request(package))
+            frozen_request, _ = _payload(fitted)
+            model = worker_model(settings, factory, controlled_task, controlled_identity, frozen_request)
         try:
             if real_selected:
                 from app.modules.investigation.openai_provider import execute_budgeted_model
@@ -289,6 +312,20 @@ def process_report(job_id: str, factory=None, github=None, model=None):
         if (not task or task.status != 'running' or task.lease_token != lease or not task.lease_expires_at
                 or utc(task.lease_expires_at) <= now()):
             return
+        if controlled_selected:
+            # Keep the report-job lock before the approval and existing session/
+            # installation/repository locks. A deleted, changed or expired
+            # approval cannot release a result after the transport returns.
+            approval = db.scalar(select(InvestigationControlledReportApproval).where(
+                InvestigationControlledReportApproval.job_id == job_id).with_for_update())
+            if (not task.controlled_selection or not approval
+                    or approval.tenant_id != task.tenant_id or approval.repository_id != task.repository_id
+                    or approval.user_id != task.user_id or approval.session_hash != task.session_hash
+                    or approval.identity != controlled_identity
+                    or approval.request_sha256 != controlled_identity.get('request_sha256')
+                    or utc(approval.expires_at) <= now()):
+                terminal(db, task, 'cancelled', 'authorization_revoked')
+                return
         session = db.scalar(select(AuthSession).where(AuthSession.id_hash == task.session_hash).with_for_update())
         ig = installation_guard(db, installation_id)
         installation = db.scalar(select(Installation).where(Installation.id == installation_id).with_for_update())
@@ -330,6 +367,8 @@ def process_report(job_id: str, factory=None, github=None, model=None):
                 'output_token_reserve': usage.output_token_reserve,
                 'omitted_evidence_ids': list(usage.omitted_evidence_ids),
             }
+            if controlled_selected:
+                context_metadata['execution_mode'] = 'controlled'
         report_values = dict(id=str(uuid4()), report_job_id=job_id, investigation_id=parent_id,
             snapshot_id=snapshot_id, repository_id=repo_id, tenant_id=identity.tenant_id, commit_sha=commit,
             provider=model.provider, model=model.model, payload=draft, input_tokens=usage.input_tokens,
