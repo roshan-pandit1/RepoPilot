@@ -62,7 +62,7 @@ class HistoryItem(BaseModel):
     updated_at: datetime
     attempts: int
     evidence_count: int
-    report_status: Literal['queued', 'running', 'completed', 'failed', 'cancelled'] | None
+    report_status: Literal['held', 'queued', 'running', 'completed', 'failed', 'cancelled'] | None
     operation: Literal['code_evidence', 'mock_orchestration']
     issue_origin: dict | None = None
 

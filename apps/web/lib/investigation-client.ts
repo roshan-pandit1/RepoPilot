@@ -34,8 +34,8 @@ export type Report = { investigation_id: string; repository_id: string; issue_id
   summary: string; hypotheses: Hypothesis[]; missing_evidence: string[]; next_steps: string[]; warnings: string[];
   disclaimer: string; input_truncated: boolean; snapshot_partial: boolean;
   context_metadata: ReportContextMetadata | null; created_at: string };
-export type ReportEnvelope = { report_job_id: string; status: JobState; attempts: number;
-  error_code: string | null; report: Report | null };
+export type ReportEnvelope = { report_job_id: string; status: JobState | "held"; attempts: number;
+  error_code: string | null; approval_state?: "pending" | "expired" | "unavailable" | null; report: Report | null };
 export type ControlledReportCase = "exact_function" | "ambiguous" | "no_evidence";
 export type ControlledReportPreview = { caseId: ControlledReportCase; requestSha256: string; jobId: string };
 export type InvestigationView = { context: IssueContext | null; job: Job | null; evidence: Evidence | null;
@@ -45,7 +45,7 @@ export type InvestigationView = { context: IssueContext | null; job: Job | null;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const commit = /^[0-9a-f]{40}$/;
 const states = new Set(["queued", "running", "completed", "failed", "cancelled"]);
-const terminal = (s: JobState) => s === "completed" || s === "failed" || s === "cancelled";
+const terminal = (s: JobState | "held") => s === "completed" || s === "failed" || s === "cancelled";
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 const text = (value: unknown, max = 30000): value is string => typeof value === "string" && [...value].length <= max;
 const number = (value: unknown, min: number, max: number): value is number =>
@@ -170,8 +170,10 @@ function evidenceResponse(value: unknown, job: Job, repo: Repository): Evidence 
 }
 
 function reportResponse(value: unknown, job: Job, context: IssueContext, evidence: Evidence, repo: Repository): ReportEnvelope {
-  if (!object(value) || !validId(value.report_job_id) || !text(value.status, 20) || !states.has(value.status) ||
-      !number(value.attempts, 0, 100) || !(value.error_code === null || text(value.error_code, 80))) throw new Error("Invalid report response.");
+  if (!object(value) || !validId(value.report_job_id) || !text(value.status, 20) || !(states.has(value.status) || value.status === "held") ||
+      !number(value.attempts, 0, 100) || !(value.error_code === null || text(value.error_code, 80)) ||
+      !(value.approval_state === undefined || value.approval_state === null ||
+        ["pending", "expired", "unavailable"].includes(value.approval_state as string))) throw new Error("Invalid report response.");
   if (value.status !== "completed") {
     if (value.report !== null) throw new Error("Invalid report response.");
     return value as ReportEnvelope;

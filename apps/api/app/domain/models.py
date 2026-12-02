@@ -616,7 +616,7 @@ class InvestigationReportJob(Base):
         UniqueConstraint("investigation_id", name="uq_report_job_investigation"),
         UniqueConstraint("id", "repository_id", "tenant_id", name="uq_report_job_owner"),
         UniqueConstraint("id", "investigation_id", "snapshot_id", "repository_id", "tenant_id", name="uq_report_job_full_owner"),
-        CheckConstraint("status IN ('queued', 'running', 'completed', 'failed', 'cancelled') AND attempts >= 0", name="ck_report_job_status"),
+        CheckConstraint("status IN ('held', 'queued', 'running', 'completed', 'failed', 'cancelled') AND attempts >= 0", name="ck_report_job_status"),
     )
 
 

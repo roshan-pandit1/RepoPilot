@@ -106,7 +106,11 @@ function TextList({ title, items }: { title: string; items: string[] }) {
 
 export function InvestigationReport({ envelope, repository }: { envelope: ReportEnvelope; repository: Repository }) {
   if (envelope.status !== "completed" || !envelope.report) return <section aria-label="Report status" className="rounded-xl border border-edge p-4">
-    <h3 className="font-semibold">Report {label[envelope.status]}</h3>
+    <h3 className="font-semibold">Report {envelope.status === "held" ?
+      envelope.approval_state === "expired" ? "approval expired" :
+      envelope.approval_state === "unavailable" ? "approval unavailable" : "awaiting approval" : label[envelope.status]}</h3>
+    {envelope.status === "held" && (envelope.approval_state === "expired" || envelope.approval_state === "unavailable") &&
+      <p role="alert" className="mt-2 text-sm text-red-300">This report cannot be released.</p>}
     {(envelope.status === "failed" || envelope.status === "cancelled") && <p role="alert" className="mt-2 text-sm text-red-300">The report could not be completed.</p>}
     {safeError(envelope.error_code) && <p className="mt-2 text-xs text-muted">{safeError(envelope.error_code)}</p>}
   </section>;
@@ -229,7 +233,7 @@ export function parseHistory(value: unknown): HistoryPage {
         states.includes(item.status) && typeof item.created_at === "string" && item.created_at.length <= 64 &&
         typeof item.updated_at === "string" && item.updated_at.length <= 64 && Number.isInteger(item.attempts) && item.attempts >= 0 &&
         Number.isInteger(item.evidence_count) && item.evidence_count >= 0 && item.evidence_count <= 30 &&
-        (item.report_status === null || states.includes(item.report_status)) &&
+        (item.report_status === null || item.report_status === "held" || states.includes(item.report_status)) &&
         ["code_evidence", "mock_orchestration"].includes(item.operation) &&
         (item.issue_origin === undefined || item.issue_origin === null || validIssueOrigin(item.issue_origin, item.issue_number)))) throw new Error("Invalid history");
   return page;
@@ -280,7 +284,7 @@ export function InvestigationHistory({ repository, onOpen, disabled = false }: {
     {page && (page.items.length === 0 ? <p className="mt-4 text-sm text-muted">No investigations found for this selection.</p> :
       <ul className="mt-4 space-y-3">{page.items.map(item => <li key={item.job_id} className="rounded-lg border border-edge p-3">
         <div className="flex flex-wrap items-start justify-between gap-2"><div className="min-w-0"><p className="break-words text-sm font-semibold">{item.issue_origin ? `Upstream issue ${item.issue_origin.repository}#${item.issue_number}` : `Issue #${item.issue_number}`}{item.issue_title ? ` · ${item.issue_title}` : ""}</p>
-          <p className="mt-1 text-xs text-muted">{label[item.status]} · {item.evidence_count} evidence · {item.attempts} attempts · Report: {item.report_status ? label[item.report_status] : "Not generated"}</p></div>
+          <p className="mt-1 text-xs text-muted">{label[item.status]} · {item.evidence_count} evidence · {item.attempts} attempts · Report: {item.report_status === "held" ? "Awaiting approval" : item.report_status ? label[item.report_status] : "Not generated"}</p></div>
           <button type="button" className="button" disabled={disabled} onClick={() => onOpen(item)} aria-label={`Open investigation for issue ${item.issue_number}, job ${item.job_id}`}>Open investigation</button></div>
         <p className="mt-2 break-all font-mono text-xs text-muted">{item.job_id}</p><p className="mt-1 text-xs text-muted">Created {date(item.created_at)} · Updated {date(item.updated_at)}</p>
       </li>)}</ul>)}

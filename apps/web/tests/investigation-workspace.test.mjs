@@ -69,6 +69,23 @@ const report = { report_job_id: reportJob, status: "completed", attempts: 1, err
     next_steps: ["Reproduce the issue."], warnings: ["Mock only"], input_truncated: false, snapshot_partial: false,
     created_at: "2026-01-01T00:00:00Z" } };
 
+test("held report remains visible as awaiting approval", async () => {
+  const held = { report_job_id: reportJob, status: "held", attempts: 0, error_code: null, report: null };
+  const api = backend({ reportValue: held });
+  const timer = new FakeClock();
+  const c = new InvestigationController(repository, api.fetch, timer);
+  await c.loadIssue("5"); await c.openJob(jobId);
+  assert.equal(c.state.report.status, "held");
+  assert.match(render(views.InvestigationReport, { envelope: c.state.report, repository }), /awaiting approval/);
+  for (const [state, label] of [["expired", "approval expired"], ["unavailable", "approval unavailable"]]) {
+    const html = render(views.InvestigationReport, { envelope: { ...held, approval_state: state }, repository });
+    assert.match(html, new RegExp(label));
+    assert.match(html, /This report cannot be released/);
+    assert.doesNotMatch(html, /awaiting approval/);
+  }
+  c.dispose();
+});
+
 class FakeClock {
   tasks = new Map(); nextId = 1;
   setTimeout = (callback, ms) => { const id = this.nextId++; this.tasks.set(id, { callback, ms }); return id; };
@@ -134,6 +151,8 @@ test("history validation rejects unexpected data and accepts a bounded page", ()
     created_at: "2026-01-01", updated_at: "2026-01-02", attempts: 1, evidence_count: 1,
     report_status: null, operation: "code_evidence" };
   assert.equal(views.parseHistory({ items: [item], next_offset: null }).items[0].issue_title, "<script>");
+  assert.equal(views.parseHistory({ items: [{ ...item, report_status: "held" }], next_offset: null }).items[0].report_status, "held");
+  assert.throws(() => views.parseHistory({ items: [{ ...item, status: "held" }], next_offset: null }));
   assert.throws(() => views.parseHistory({ items: [{ ...item, job_id: "../bad" }], next_offset: null }));
   assert.throws(() => views.parseHistory({ items: [item], next_offset: 10001 }));
 });

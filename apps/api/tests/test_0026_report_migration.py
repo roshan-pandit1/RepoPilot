@@ -66,6 +66,8 @@ def _exercise_migration(url, env):
         assert tuple(db.execute(text("SELECT status,attempts FROM investigation_report_outbox WHERE job_id='report-job'")).one()) == ('processed', 1)
         assert db.execute(text('SELECT count(*) FROM investigation_controlled_report_approvals')).scalar_one() == 0
     engine.dispose()
+    # Drift is meaningful against current metadata only after reaching head.
+    alembic('upgrade', 'head')
     assert 'No new upgrade operations detected' in alembic('check').stdout
 
 

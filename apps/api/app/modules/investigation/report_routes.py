@@ -106,7 +106,8 @@ class ReportView(BaseModel):
 
 class ReportEnvelope(BaseModel):
     report_job_id: str
-    status: Literal['queued', 'running', 'completed', 'failed', 'cancelled']
+    status: Literal['held', 'queued', 'running', 'completed', 'failed', 'cancelled']
+    approval_state: Literal['pending', 'expired', 'unavailable'] | None = None
     attempts: int
     error_code: str | None
     created_at: datetime
@@ -118,7 +119,7 @@ class ReportEnvelope(BaseModel):
 class ControlledReportAction(BaseModel):
     """Two-step consent for deterministic test responses only."""
     model_config = ConfigDict(extra='forbid')
-    action: Literal['preview', 'confirm']
+    action: Literal['preview', 'confirm', 'prepare_operator', 'release_operator']
     case_id: Literal['exact_function', 'ambiguous', 'no_evidence']
     request_sha256: str | None = Field(default=None, pattern=r'^[0-9a-f]{64}$')
 
@@ -275,9 +276,77 @@ def request_report(request: Request, repository_id: int = Path(gt=0, lt=2**63), 
     settings = get_settings()
     if body is not None:
         from hmac import compare_digest
+        from pathlib import Path as FilePath
         from app.modules.investigation.controlled_report import enabled, scope
         if not enabled(settings):
             raise HTTPException(404, 'Controlled report mode is unavailable')
+        if body.action in ('prepare_operator', 'release_operator'):
+            from app.modules.investigation.operator_report_approval import (
+                bind_operator_identity, prepare_operator_request, require_operator_approval,
+            )
+            from app.modules.patches.inference_ledger import LedgerError, PilotLedger, canonical_identity
+
+            if identity.demo or not identity.session_hash:
+                raise HTTPException(403, 'Authenticated session required')
+            try:
+                ledger = PilotLedger(FilePath(settings.investigation_controlled_ledger_dir))
+                if task is None:
+                    if body.action != 'prepare_operator' or body.request_sha256 is not None:
+                        raise HTTPException(409, 'Prepare the report before approval')
+                    local_identity, _ = scope(db, parent, snapshot, body.case_id, identity.tenant_id)
+                    task = InvestigationReportJob(id=str(uuid4()), investigation_id=parent.id,
+                        snapshot_id=snapshot.id, repository_id=repository_id, tenant_id=identity.tenant_id,
+                        user_id=identity.user_id, session_hash=identity.session_hash,
+                        controlled_selection=True, status='held')
+                    db.add(task)
+                    db.flush()
+                    bound = bind_operator_identity(local_identity, report_job_id=task.id,
+                        user_id=identity.user_id, session_hash=identity.session_hash)
+                    key = prepare_operator_request(ledger, bound, tenant_id=identity.tenant_id,
+                        report_job_id=task.id, user_id=identity.user_id, session_hash=identity.session_hash)
+                    db.add(InvestigationControlledReportApproval(job_id=task.id, repository_id=repository_id,
+                        tenant_id=identity.tenant_id, user_id=identity.user_id, session_hash=identity.session_hash,
+                        identity=bound, request_sha256=bound['request_sha256'],
+                        expires_at=datetime.fromisoformat(bound['expires_at'])))
+                else:
+                    approval = db.get(InvestigationControlledReportApproval, task.id)
+                    if (not task.controlled_selection or task.user_id != identity.user_id
+                            or task.session_hash != identity.session_hash or not approval
+                            or not isinstance(approval.identity, dict)
+                            or approval.user_id != identity.user_id or approval.session_hash != identity.session_hash
+                            or approval.tenant_id != identity.tenant_id or approval.repository_id != repository_id
+                            or approval.identity.get('version') != 'pilot-report-operator-identity-v2'
+                            or approval.identity.get('case_id') != body.case_id
+                            or approval.request_sha256 != approval.identity.get('request_sha256')
+                            or utc(approval.expires_at) <= now()):
+                        raise HTTPException(409, 'A different report was already requested')
+                    bound = approval.identity
+                    key = prepare_operator_request(ledger, bound, tenant_id=identity.tenant_id,
+                        report_job_id=task.id, user_id=identity.user_id, session_hash=identity.session_hash)
+                    if body.action == 'release_operator':
+                        if not body.request_sha256 or not compare_digest(bound['request_sha256'], body.request_sha256):
+                            raise HTTPException(409, 'Report confirmation changed')
+                        if task.status == 'held':
+                            # Rebuild exact evidence and request under the same current-access locks.
+                            refreshed, _ = scope(db, parent, snapshot, body.case_id, identity.tenant_id)
+                            refreshed['issued_at'], refreshed['expires_at'] = bound['issued_at'], bound['expires_at']
+                            refreshed = bind_operator_identity(refreshed, report_job_id=task.id,
+                                user_id=identity.user_id, session_hash=identity.session_hash)
+                            if not compare_digest(canonical_identity(refreshed), canonical_identity(bound)):
+                                raise HTTPException(409, 'Report evidence changed')
+                            require_operator_approval(ledger, bound, tenant_id=identity.tenant_id,
+                                report_job_id=task.id, user_id=identity.user_id, session_hash=identity.session_hash)
+                            task.status = 'queued'
+                            db.add(InvestigationReportOutbox(job_id=task.id, repository_id=repository_id,
+                                tenant_id=identity.tenant_id))
+                result = {'report_job_id': task.id, 'status': task.status, 'provider': 'controlled',
+                          'approval_key': key, 'request_sha256': bound['request_sha256'],
+                          'request_bytes': bound['request_bytes']}
+                db.commit()
+                return result
+            except (LedgerError, ModelError, KeyError, TypeError, ValueError):
+                db.rollback()
+                raise HTTPException(409, 'Operator approval is unavailable or expired') from None
         if task:
             existing = db.get(InvestigationControlledReportApproval, task.id)
             if not existing or existing.identity.get('case_id') != body.case_id:
@@ -315,7 +384,6 @@ def request_report(request: Request, repository_id: int = Path(gt=0, lt=2**63), 
         db.add(task)
         db.flush()
         if body is not None:
-            from datetime import datetime
             from app.modules.investigation.controlled_report import approve
             try:
                 approve(settings, local_identity)
@@ -353,6 +421,17 @@ def get_report(repository_id: int = Path(gt=0, lt=2**63), job_id: UUID = Path(),
     result = {'report_job_id': task.id, 'status': task.status, 'attempts': task.attempts,
               'error_code': task.error_code, 'created_at': task.created_at, 'started_at': task.started_at,
               'completed_at': task.completed_at, 'report': None}
+    if task.status == 'held':
+        approval = db.scalar(select(InvestigationControlledReportApproval).where(
+            InvestigationControlledReportApproval.job_id == task.id,
+            InvestigationControlledReportApproval.repository_id == repository_id,
+            InvestigationControlledReportApproval.tenant_id == identity.tenant_id,
+            InvestigationControlledReportApproval.user_id == identity.user_id,
+            InvestigationControlledReportApproval.session_hash == task.session_hash))
+        # This is a read-only observation of record presence and expiry, not a
+        # ledger authorization check or a promise that release will succeed.
+        result['approval_state'] = ('unavailable' if approval is None else
+            'expired' if utc(approval.expires_at) <= now() else 'pending')
     if task.status == 'completed':
         report = db.scalar(select(InvestigationReport).where(InvestigationReport.report_job_id == task.id,
             InvestigationReport.investigation_id == parent.id, InvestigationReport.snapshot_id == snapshot.id,

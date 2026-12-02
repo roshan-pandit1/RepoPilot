@@ -213,10 +213,17 @@ test("controlled report proxy is test gated, bounded and validates the confirmat
   const confirm = { action: "confirm", case_id: "exact_function", request_sha256: "a".repeat(64) };
   assert.equal((await route.POST(req(confirm), context)).status, 202);
   assert.equal(calls[1].options.body, JSON.stringify(confirm));
+  const prepare = { action: "prepare_operator", case_id: "exact_function" };
+  const release = { action: "release_operator", case_id: "exact_function", request_sha256: "b".repeat(64) };
+  assert.equal((await route.POST(req(prepare), context)).status, 202);
+  assert.equal(calls[2].options.body, JSON.stringify(prepare));
+  assert.equal((await route.POST(req(release), context)).status, 202);
+  assert.equal(calls[3].options.body, JSON.stringify(release));
   for (const bad of [{ ...preview, extra: "x" }, { ...confirm, request_sha256: "0" },
-    { ...preview, case_id: "other" }, { ...preview, extra: "x".repeat(600) }])
+    { ...preview, case_id: "other" }, { ...preview, extra: "x".repeat(600) },
+    { ...prepare, request_sha256: "a".repeat(64) }, { ...release, request_sha256: "0" }])
     assert.equal((await route.POST(req(bad), context)).status, 422);
-  assert.equal(calls.length, 2);
+  assert.equal(calls.length, 4);
 });
 
 
