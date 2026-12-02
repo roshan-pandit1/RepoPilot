@@ -83,8 +83,13 @@ class GuardedPilotTransport(httpx.AsyncBaseTransport):
                 or not 1 <= options["num_ctx"] <= 8192 or type(options.get("num_predict")) is not int
                 or not 1 <= options["num_predict"] <= 2048):
             raise LedgerError("invalid_transport_configuration")
-        if identity.get("version") == "pilot-report-inference-identity-v1":
+        if identity.get("version") in {"pilot-report-inference-identity-v1", "pilot-report-operator-identity-v2"}:
             self._validate_report_request(payload, identity)
+        # Operator-bound report identities are preparation-only in this phase.
+        # They cannot be sent to a daemon, regardless of application settings.
+        if (identity.get("version") == "pilot-report-operator-identity-v2"
+                and type(inner) is not httpx.MockTransport):
+            raise LedgerError("real_report_transport_not_enabled")
 
     @property
     def approved_identity(self) -> dict:

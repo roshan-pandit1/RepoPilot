@@ -1,5 +1,13 @@
 # Verification record
 
+## Phase 4A.3 local report preparation
+
+The isolated restored Ollama application, synthetic operator-approval
+primitives, affected tests and observed canary limits are documented in
+[Phase 4A.3 local report preparation](phase4a3-local-report-preparation.md).
+No inference was performed. Actual worker authorization and daemon isolation
+remain unverified.
+
 ## Phase 4A.2 controlled report qualification
 
 The current controlled-report test path, supported-Node frontend checks,

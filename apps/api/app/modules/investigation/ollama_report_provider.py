@@ -199,7 +199,7 @@ class OllamaInvestigationModel:
             canonical_identity(identity)
         except LedgerError:
             raise ModelError("model_not_enabled") from None
-        if (identity.get("version") != "pilot-report-inference-identity-v1"
+        if (identity.get("version") not in {"pilot-report-inference-identity-v1", "pilot-report-operator-identity-v2"}
                 or identity.get("operation") != "investigation_report"
                 or identity.get("scope") != "synthetic_only"
                 or identity.get("model") != MODEL
