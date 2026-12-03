@@ -1,18 +1,20 @@
 """Controlled synthetic report protocol; this module cannot call a model server."""
 from datetime import timedelta
 from hashlib import sha256
+from hmac import compare_digest
 import json
 from pathlib import Path
 
 import httpx
 
-from app.domain.models import (AuthSession, Installation, InstallationGuard, InvestigationControlledReportApproval,
+from app.domain.models import (AuthSession, CodeSnapshot, Installation, InstallationGuard, InvestigationControlledReportApproval,
     InvestigationEvidenceManifest, InvestigationJob, InvestigationReportJob, Membership, Repository, RepositoryGuard, now)
 from app.modules.auth.session import utc
 from app.modules.investigation.ollama_report_provider import (ENDPOINT, MODEL, MODEL_MANIFEST_SHA256,
     OllamaInvestigationModel, _payload, fit_local_context)
 from app.modules.investigation.report_model import ModelError, build_package, model_request
 from app.modules.investigation.reporting import evidence_inputs
+from app.modules.investigation.retrieval import InvalidEvidence, SnapshotUnavailable, readable_snapshot
 from app.modules.patches.guarded_transport import GuardedPilotTransport
 from app.modules.patches.inference_ledger import LedgerError, PilotLedger, canonical_identity
 
@@ -139,6 +141,26 @@ def worker_model(settings, factory, task, identity, request):
                     or not repository_guard or repository_guard.revoked
                     or not parent or parent.status != "completed" or parent.snapshot_id != task.snapshot_id):
                 raise LedgerError("approval_invalid")
+            # Reconstruct the evidence-bound request at the transport claim, not
+            # just at worker startup. The preceding provider metadata requests
+            # can take time, during which source records may have changed.
+            snapshot = db.get(CodeSnapshot, task.snapshot_id)
+            try:
+                if (not snapshot or not snapshot.published or snapshot.repository_id != task.repository_id
+                        or snapshot.tenant_id != task.tenant_id or snapshot.commit_sha != parent.snapshot_commit_sha
+                        or snapshot.inventory_coverage == "PARTIAL_INVENTORY"):
+                    raise LedgerError("approval_invalid")
+                snapshot = readable_snapshot(db, parent)
+                rebuilt, _ = scope(db, parent, snapshot, identity["case_id"], task.tenant_id)
+                rebuilt["issued_at"], rebuilt["expires_at"] = identity["issued_at"], identity["expires_at"]
+                if identity["version"] == "pilot-report-operator-identity-v2":
+                    from app.modules.investigation.operator_report_approval import bind_operator_identity
+                    rebuilt = bind_operator_identity(rebuilt, report_job_id=task.id, user_id=task.user_id,
+                                                     session_hash=task.session_hash)
+                if not compare_digest(canonical_identity(rebuilt), canonical_identity(identity)):
+                    raise LedgerError("approval_invalid")
+            except (ModelError, InvalidEvidence, SnapshotUnavailable, KeyError, TypeError, ValueError):
+                raise LedgerError("approval_invalid") from None
             return identity
     try:
         ledger = PilotLedger(Path(settings.investigation_controlled_ledger_dir))

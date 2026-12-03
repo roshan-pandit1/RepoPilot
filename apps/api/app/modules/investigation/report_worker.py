@@ -27,6 +27,7 @@ from app.modules.github.issue_context_client import IssueContextClient
 from app.modules.investigation.report_model import (ModelError, ModelTimeout, ModelUnavailable, build_package, execute_model,
                                                     get_investigation_model)
 from app.modules.investigation.reporting import evidence_inputs, render_report_payload
+from app.modules.investigation.retrieval import InvalidEvidence, SnapshotUnavailable, readable_snapshot
 
 
 class ReportTransientError(Exception):
@@ -131,7 +132,7 @@ def process_report(job_id: str, factory=None, github=None, model=None):
         allowed = visible_github_repositories(identity, source, installation_id)
         return any(item['id'] == repo_id and item['full_name'] == repo_name for item in allowed)
 
-    def check_local(db):
+    def check_local(db, *, lock_snapshot=False):
         session = db.get(AuthSession, identity.session_hash)
         repo = db.get(Repository, repo_id)
         installation = db.get(Installation, installation_id)
@@ -154,6 +155,10 @@ def process_report(job_id: str, factory=None, github=None, model=None):
                 or snapshot.tenant_id != identity.tenant_id
                 or snapshot.repository_id != repo_id or snapshot.commit_sha != commit):
             raise ModelError('authorization_revoked')
+        try:
+            snapshot = readable_snapshot(db, parent, lock=lock_snapshot)
+        except (InvalidEvidence, SnapshotUnavailable):
+            raise ModelError('evidence_unavailable') from None
         return parent, snapshot
 
     try:
@@ -343,7 +348,7 @@ def process_report(job_id: str, factory=None, github=None, model=None):
             terminal(db, task, 'cancelled', 'authorization_revoked')
             return
         try:
-            parent, snapshot = check_local(db)
+            parent, snapshot = check_local(db, lock_snapshot=True)
             current = evidence_inputs(db, parent, snapshot)
             current_state = [(row['chunk_id'], row['path'], row['symbol'], row['start_line'], row['end_line'], row['citation'], row['fingerprint'])
                              for row in current]

@@ -7,7 +7,7 @@ import { InvestigationController, safeCitation, safeIssueUrl, validIssueOrigin }
 import type { Citation, ControlledReportCase, Evidence, InvestigationView, IssueContext, IssueOrigin, Job, ReportEnvelope } from "@/lib/investigation-client";
 
 const blank: InvestigationView = { context: null, job: null, evidence: null, report: null,
-  reportMissing: false, controlledPreview: null, acceptedJobId: null, busy: "", error: "", notice: "" };
+  reportMissing: false, controlledPreview: null, controlledOperator: null, acceptedJobId: null, busy: "", error: "", notice: "" };
 const label: Record<string, string> = { queued: "Queued", running: "Running", completed: "Completed",
   failed: "Failed", cancelled: "Cancelled or access denied" };
 const safeErrors: Record<string, string> = { repository_unavailable: "Repository access is unavailable.",
@@ -17,6 +17,7 @@ const safeErrors: Record<string, string> = { repository_unavailable: "Repository
   worker_timeout: "The worker timed out and may retry.", database_temporarily_unavailable: "Storage is temporarily unavailable.",
   github_verification_unavailable: "GitHub access could not be verified.", invalid_evidence: "The evidence could not be verified.",
   model_output_invalid: "The report response was invalid.", model_output_too_large: "The report response was too large.",
+  approval_expired: "The approval expired. Start a new investigation for a separate approval.",
   model_not_enabled: "The selected report provider is disabled.",
   budget_exhausted: "The report experiment budget is exhausted.",
   budget_unavailable: "The report experiment is unavailable.",
@@ -356,26 +357,43 @@ export function InvestigationWorkspace({ repository, selectedIssue, controlledRe
             snapshotId={view.job.snapshot_id} commit={view.job.commit_sha} />}
           {view.reportMissing && !view.job.issue_origin && <div className="rounded-xl border border-edge p-4"><p className="text-sm text-muted">No report has been generated for this investigation.</p>
             <button className="button mt-3" disabled={!!view.busy} onClick={() => { void controller.current?.generateReport(); }}>{view.busy === "report" ? "Submitting…" : "Generate report"}</button>
-            {controlledReports && <div className="mt-4 border-t border-edge pt-4">
+          </div>}
+          {controlledReports && (view.reportMissing || view.report?.status === "held") && <div className="rounded-xl border border-edge p-4">
               <p className="text-sm font-medium">Controlled synthetic report test</p>
               <p className="mt-1 text-xs text-muted">This uses a fixed test response. No model inference occurs.</p>
               <label className="mt-2 block text-sm">Synthetic case
                 <select aria-label="Synthetic case" className="ml-2 rounded border border-edge px-2 py-1" value={controlledCase} disabled={!!view.busy}
-                  onChange={event => { setControlledCase(event.target.value as ControlledReportCase); controller.current?.clearControlledPreview(); }}>
+                  onChange={event => { setControlledCase(event.target.value as ControlledReportCase); controller.current?.clearControlledPreview(); controller.current?.clearControlledOperator(); }}>
                   <option value="exact_function">Known synthetic defect</option>
                   <option value="ambiguous">Competing explanations</option>
                   <option value="no_evidence">Insufficient evidence</option>
                 </select>
               </label>
-              <button type="button" className="button mt-2" disabled={!!view.busy}
+              {view.reportMissing && <button type="button" className="button mt-2" disabled={!!view.busy}
                 onClick={() => { void controller.current?.previewControlled(controlledCase); }}>Preview controlled report</button>
+              }
               {view.controlledPreview && <div className="mt-3 text-xs text-muted">
                 <p>Request SHA-256: <code className="break-all">{view.controlledPreview.requestSha256}</code></p>
                 <button type="button" className="button mt-2" disabled={!!view.busy}
                   onClick={() => { void controller.current?.confirmControlled(); }}>Confirm controlled report</button>
               </div>}
+              {(view.reportMissing || view.report?.approval_state === "pending") && <button type="button" className="button mt-2 ml-2" disabled={!!view.busy}
+                onClick={() => { void controller.current?.prepareControlledOperator(controlledCase); }}>{view.reportMissing ? "Prepare held request" : "Review held request"}</button>}
+              {view.controlledOperator && <div className="mt-3 rounded border border-edge p-3 text-xs text-muted" aria-label="Controlled request review">
+                <p>This requests a controlled test response for the selected synthetic case. It will not run a model.</p>
+                <p className="mt-2">Approval must be recorded separately by the operator. Releasing does not grant approval.</p>
+                <p className="mt-2 break-all">Approval key: <code>{view.controlledOperator.approvalKey}</code></p>
+                <p className="break-all">Request SHA-256: <code>{view.controlledOperator.requestSha256}</code></p>
+                <p>Request size: {view.controlledOperator.requestBytes} bytes</p>
+                <button type="button" className="button mt-2" disabled={!!view.busy || view.report?.approval_state !== "pending"}
+                  onClick={() => { void controller.current?.releaseControlledOperator(); }}>Release approved controlled request</button>
+              </div>}
+              {view.report?.status === "held" && view.report.approval_state === "expired" && <div className="mt-3">
+                <p className="text-xs text-muted">Cancellation preserves this request. A new investigation and separate approval are required.</p>
+                <button type="button" className="button mt-2" disabled={!!view.busy}
+                  onClick={() => { void controller.current?.abandonExpiredControlledOperator(controlledCase); }}>Cancel expired request</button>
+              </div>}
             </div>}
-          </div>}
         </>}
       </>}
     </div>}

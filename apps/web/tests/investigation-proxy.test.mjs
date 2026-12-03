@@ -219,11 +219,15 @@ test("controlled report proxy is test gated, bounded and validates the confirmat
   assert.equal(calls[2].options.body, JSON.stringify(prepare));
   assert.equal((await route.POST(req(release), context)).status, 202);
   assert.equal(calls[3].options.body, JSON.stringify(release));
+  const abandon = { action: "abandon_expired_operator", case_id: "exact_function" };
+  assert.equal((await route.POST(req(abandon), context)).status, 202);
+  assert.equal(calls[4].options.body, JSON.stringify(abandon));
   for (const bad of [{ ...preview, extra: "x" }, { ...confirm, request_sha256: "0" },
     { ...preview, case_id: "other" }, { ...preview, extra: "x".repeat(600) },
-    { ...prepare, request_sha256: "a".repeat(64) }, { ...release, request_sha256: "0" }])
+    { ...prepare, request_sha256: "a".repeat(64) }, { ...release, request_sha256: "0" },
+    { ...abandon, request_sha256: "a".repeat(64) }])
     assert.equal((await route.POST(req(bad), context)).status, 422);
-  assert.equal(calls.length, 4);
+  assert.equal(calls.length, 5);
 });
 
 

@@ -33,7 +33,7 @@ export async function POST(request: NextRequest, context: Context) {
     const cases = ["exact_function", "ambiguous", "no_evidence"];
     const keys = Object.keys(value).sort().join(",");
     if (!cases.includes(value.case_id as string) ||
-        !((["preview", "prepare_operator"].includes(value.action as string) && keys === "action,case_id") ||
+        !((["preview", "prepare_operator", "abandon_expired_operator"].includes(value.action as string) && keys === "action,case_id") ||
           (["confirm", "release_operator"].includes(value.action as string) && keys === "action,case_id,request_sha256" &&
             typeof value.request_sha256 === "string" && /^[0-9a-f]{64}$/.test(value.request_sha256)))) throw new Error();
     return forward(request, context, JSON.stringify(value));

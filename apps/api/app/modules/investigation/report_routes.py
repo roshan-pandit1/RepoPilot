@@ -119,7 +119,7 @@ class ReportEnvelope(BaseModel):
 class ControlledReportAction(BaseModel):
     """Two-step consent for deterministic test responses only."""
     model_config = ConfigDict(extra='forbid')
-    action: Literal['preview', 'confirm', 'prepare_operator', 'release_operator']
+    action: Literal['preview', 'confirm', 'prepare_operator', 'release_operator', 'abandon_expired_operator']
     case_id: Literal['exact_function', 'ambiguous', 'no_evidence']
     request_sha256: str | None = Field(default=None, pattern=r'^[0-9a-f]{64}$')
 
@@ -280,6 +280,34 @@ def request_report(request: Request, repository_id: int = Path(gt=0, lt=2**63), 
         from app.modules.investigation.controlled_report import enabled, scope
         if not enabled(settings):
             raise HTTPException(404, 'Controlled report mode is unavailable')
+        if body.action == 'abandon_expired_operator':
+            # Recovery preserves the original job and approval: never re-arm a
+            # digest, create another report, or silently approve an attempt.
+            if identity.demo or not identity.session_hash or body.request_sha256 is not None or not task:
+                raise HTTPException(409, 'Expired report request is unavailable')
+            approval = db.get(InvestigationControlledReportApproval, task.id)
+            if (not task.controlled_selection or task.user_id != identity.user_id
+                    or task.session_hash != identity.session_hash or not approval
+                    or approval.tenant_id != identity.tenant_id or approval.repository_id != repository_id
+                    or approval.user_id != identity.user_id or approval.session_hash != identity.session_hash
+                    or not isinstance(approval.identity, dict)
+                    or approval.identity.get('version') != 'pilot-report-operator-identity-v2'
+                    or approval.identity.get('case_id') != body.case_id
+                    or approval.request_sha256 != approval.identity.get('request_sha256')
+                    or utc(approval.expires_at) > now()):
+                raise HTTPException(409, 'Expired report request is unavailable')
+            if task.status == 'held':
+                # An outbox for a held task is an invariant violation, not a
+                # reason to erase a potentially deliverable job.
+                if db.get(InvestigationReportOutbox, task.id) is not None:
+                    raise HTTPException(409, 'Expired report request cannot be cancelled')
+                task.status = 'cancelled'
+                task.error_code = 'approval_expired'
+                task.completed_at = task.updated_at = now()
+            elif task.status != 'cancelled' or task.error_code != 'approval_expired':
+                raise HTTPException(409, 'Expired report request cannot be cancelled')
+            db.commit()
+            return {'report_job_id': task.id, 'status': task.status, 'provider': 'controlled'}
         if body.action in ('prepare_operator', 'release_operator'):
             from app.modules.investigation.operator_report_approval import (
                 bind_operator_identity, prepare_operator_request, require_operator_approval,

@@ -83,6 +83,9 @@ test("held report remains visible as awaiting approval", async () => {
     assert.match(html, /This report cannot be released/);
     assert.doesNotMatch(html, /awaiting approval/);
   }
+  const cancelled = render(views.InvestigationReport, { envelope: { ...held, status: "cancelled", error_code: "approval_expired" }, repository });
+  assert.match(cancelled, /approval expired/i);
+  assert.match(cancelled, /new investigation/);
   c.dispose();
 });
 
@@ -316,6 +319,74 @@ test("controlled preview rejects malformed response and does not issue confirmat
   assert.equal(c.state.controlledPreview, null);
   assert.equal(c.state.error, "Invalid controlled report preview.");
   await c.confirmControlled(); assert.equal(posts, 1); c.dispose();
+});
+
+test("held controlled report requires separately approved release and supports reopening review", async () => {
+  const api = backend({ reportValue: null });
+  const calls = []; let status = "missing";
+  const fetch = async (url, options) => {
+    if (url.endsWith("/report") && options.method === "POST") {
+      const body = JSON.parse(options.body); calls.push(body);
+      if (body.action === "prepare_operator") {
+        status = "held";
+        return Response.json({ provider: "controlled", status, report_job_id: reportJob,
+          request_sha256: "a".repeat(64), approval_key: "b".repeat(64), request_bytes: 1024 }, { status: 202 });
+      }
+      assert.equal(body.action, "release_operator"); status = "queued";
+      return Response.json({ provider: "controlled", status, report_job_id: reportJob }, { status: 202 });
+    }
+    if (url.endsWith("/report") && status !== "missing") return Response.json({ report_job_id: reportJob, status,
+      approval_state: status === "held" ? "pending" : null, attempts: 0, error_code: null, report: null });
+    return api.fetch(url, options);
+  };
+  const c = new InvestigationController(repository, fetch, new FakeClock());
+  await c.loadIssue("5"); await c.openJob(jobId);
+  await c.releaseControlledOperator(); assert.equal(calls.length, 0);
+  await c.prepareControlledOperator("exact_function");
+  assert.equal(c.state.report.status, "held");
+  assert.equal(c.state.controlledOperator.requestSha256, "a".repeat(64));
+  assert.equal(c.state.controlledOperator.approvalKey, "b".repeat(64));
+  assert.deepEqual(calls[0], { action: "prepare_operator", case_id: "exact_function" });
+  c.clearControlledOperator(); await c.prepareControlledOperator("exact_function");
+  await c.releaseControlledOperator();
+  assert.deepEqual(calls[2], { action: "release_operator", case_id: "exact_function", request_sha256: "a".repeat(64) });
+  assert.equal(c.state.report.status, "queued"); assert.equal(c.state.controlledOperator, null); c.dispose();
+});
+
+test("unapproved held release shows an error and never fabricates approval", async () => {
+  const api = backend({ reportValue: null }); let held = false;
+  const fetch = async (url, options) => {
+    if (url.endsWith("/report") && options.method === "POST") {
+      const body = JSON.parse(options.body);
+      if (body.action === "prepare_operator") { held = true; return Response.json({ provider: "controlled", status: "held",
+        report_job_id: reportJob, request_sha256: "a".repeat(64), approval_key: "b".repeat(64), request_bytes: 1024 }); }
+      return Response.json({}, { status: 409 });
+    }
+    if (url.endsWith("/report") && held) return Response.json({ report_job_id: reportJob, status: "held",
+      approval_state: "pending", attempts: 0, error_code: null, report: null });
+    return api.fetch(url, options);
+  };
+  const c = new InvestigationController(repository, fetch, new FakeClock());
+  await c.loadIssue("5"); await c.openJob(jobId); await c.prepareControlledOperator("exact_function");
+  await c.releaseControlledOperator();
+  assert.match(c.state.error, /Approval is not available/); assert.equal(c.state.report, null); c.dispose();
+});
+
+test("expired held request abandonment preserves explicit new-investigation requirement", async () => {
+  const expired = { report_job_id: reportJob, status: "held", approval_state: "expired", attempts: 0, error_code: null, report: null };
+  const api = backend({ reportValue: expired }); let cancelled = false; let body;
+  const fetch = async (url, options) => {
+    if (url.endsWith("/report") && options.method === "POST") {
+      body = JSON.parse(options.body); cancelled = true;
+      return Response.json({ report_job_id: reportJob, status: "cancelled", provider: "controlled" });
+    }
+    if (url.endsWith("/report") && cancelled) return Response.json({ ...expired, status: "cancelled", approval_state: null });
+    return api.fetch(url, options);
+  };
+  const c = new InvestigationController(repository, fetch, new FakeClock());
+  await c.loadIssue("5"); await c.openJob(jobId); await c.abandonExpiredControlledOperator("exact_function");
+  assert.deepEqual(body, { action: "abandon_expired_operator", case_id: "exact_function" });
+  assert.equal(c.state.report.status, "cancelled"); assert.match(c.state.notice, /new investigation/); c.dispose();
 });
 
 test("revoked access and expired sessions clear cached content", async () => {

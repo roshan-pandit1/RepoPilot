@@ -38,8 +38,11 @@ export type ReportEnvelope = { report_job_id: string; status: JobState | "held";
   error_code: string | null; approval_state?: "pending" | "expired" | "unavailable" | null; report: Report | null };
 export type ControlledReportCase = "exact_function" | "ambiguous" | "no_evidence";
 export type ControlledReportPreview = { caseId: ControlledReportCase; requestSha256: string; jobId: string };
+export type ControlledOperatorReview = { caseId: ControlledReportCase; requestSha256: string; approvalKey: string;
+  requestBytes: number; jobId: string; reportJobId: string };
 export type InvestigationView = { context: IssueContext | null; job: Job | null; evidence: Evidence | null;
   report: ReportEnvelope | null; reportMissing: boolean; controlledPreview: ControlledReportPreview | null;
+  controlledOperator: ControlledOperatorReview | null;
   acceptedJobId: string | null; busy: string; error: string; notice: string };
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -227,7 +230,7 @@ type Timer = ReturnType<typeof setTimeout>;
 type Clock = { setTimeout: (callback: () => void, ms: number) => Timer; clearTimeout: (id: Timer) => void };
 const clock: Clock = { setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: id => clearTimeout(id) };
 const initial = (): InvestigationView => ({ context: null, job: null, evidence: null, report: null,
-  reportMissing: false, controlledPreview: null, acceptedJobId: null, busy: "", error: "", notice: "" });
+  reportMissing: false, controlledPreview: null, controlledOperator: null, acceptedJobId: null, busy: "", error: "", notice: "" });
 
 export class InvestigationController {
   state: InvestigationView = initial();
@@ -287,7 +290,8 @@ export class InvestigationController {
     if (epoch !== this.epoch || this.disposed) return;
     const safe = new Set(["Invalid issue context response.", "Invalid investigation status response.", "Invalid evidence response.",
       "Invalid report response.", "Invalid report context metadata.", "Invalid report citation.",
-      "Invalid submission response.", "Invalid report submission response.", "Invalid controlled report preview."]);
+      "Invalid submission response.", "Invalid report submission response.", "Invalid controlled report preview.",
+      "Approval is not available, expired, or the request changed. Reopen the investigation to check."]);
     const message = error instanceof RequestFailure ? error.message : error instanceof Error && error.name === "AbortError" ?
       "Request timed out. Please try again." : error instanceof Error && safe.has(error.message) ? error.message : "Request unavailable. Please try again.";
     // On any inability to revalidate, remove cached issue and source/report content.
@@ -441,6 +445,70 @@ export class InvestigationController {
     finally { if (epoch === this.epoch) this.submitting = false; }
   }
   clearControlledPreview() { this.update({ controlledPreview: null }); }
+  clearControlledOperator() { this.update({ controlledOperator: null }); }
+  async prepareControlledOperator(caseId: ControlledReportCase) {
+    const job = this.state.job, report = this.state.report;
+    if (!job || job.status !== "completed" || job.operation !== "code_evidence" || !this.state.evidence ||
+        !(this.state.reportMissing || (report?.status === "held" && report.approval_state === "pending")) || this.submitting ||
+        !["exact_function", "ambiguous", "no_evidence"].includes(caseId)) return;
+    this.cancel(); this.submitting = true; const epoch = this.epoch;
+    this.update({ busy: "report", error: "", controlledOperator: null });
+    try {
+      const body = JSON.stringify({ action: "prepare_operator", case_id: caseId });
+      const value = await this.request(`/api/investigations/${this.repo.id}/jobs/${job.job_id}/report`, "POST",
+        { "content-type": "application/json" }, body);
+      if (!object(value) || value.provider !== "controlled" || value.status !== "held" || !validId(value.report_job_id) ||
+          (report && report.report_job_id !== value.report_job_id) || typeof value.request_sha256 !== "string" ||
+          !/^[0-9a-f]{64}$/.test(value.request_sha256) || typeof value.approval_key !== "string" ||
+          !/^[0-9a-f]{64}$/.test(value.approval_key) || !number(value.request_bytes, 1, 65536))
+        throw new Error("Invalid controlled report preview.");
+      if (epoch === this.epoch) {
+        const review = { caseId, requestSha256: value.request_sha256, approvalKey: value.approval_key,
+          requestBytes: value.request_bytes, jobId: job.job_id, reportJobId: value.report_job_id };
+        this.reportPolls = 0;
+        await this.loadResults(epoch, true);
+        if (epoch === this.epoch && this.state.report?.status === "held" && this.state.report.report_job_id === review.reportJobId)
+          this.update({ controlledOperator: review });
+      }
+    } catch (error) { this.failed(error, epoch); }
+    finally { if (epoch === this.epoch) this.submitting = false; }
+  }
+  async releaseControlledOperator() {
+    const job = this.state.job, review = this.state.controlledOperator, report = this.state.report;
+    if (!job || !review || !report || report.status !== "held" || report.approval_state !== "pending" ||
+        report.report_job_id !== review.reportJobId || review.jobId !== job.job_id || !this.state.evidence || this.submitting) return;
+    this.cancel(); this.submitting = true; const epoch = this.epoch; this.update({ busy: "report", error: "" });
+    try {
+      const body = JSON.stringify({ action: "release_operator", case_id: review.caseId, request_sha256: review.requestSha256 });
+      const value = await this.request(`/api/investigations/${this.repo.id}/jobs/${job.job_id}/report`, "POST",
+        { "content-type": "application/json" }, body);
+      if (!object(value) || value.provider !== "controlled" || value.report_job_id !== review.reportJobId ||
+          !["queued", "running", "completed"].includes(value.status as string)) throw new Error("Invalid report submission response.");
+      if (epoch === this.epoch) { this.update({ controlledOperator: null }); this.reportPolls = 0; await this.loadResults(epoch, true); }
+    } catch (error) {
+      this.failed(error instanceof RequestFailure && error.status === 409 ?
+        new Error("Approval is not available, expired, or the request changed. Reopen the investigation to check.") : error, epoch);
+    } finally { if (epoch === this.epoch) this.submitting = false; }
+  }
+  async abandonExpiredControlledOperator(caseId: ControlledReportCase) {
+    const job = this.state.job, report = this.state.report;
+    if (!job || !report || report.status !== "held" || report.approval_state !== "expired" ||
+        !this.state.evidence || this.submitting || !["exact_function", "ambiguous", "no_evidence"].includes(caseId)) return;
+    this.cancel(); this.submitting = true; const epoch = this.epoch; this.update({ busy: "report", error: "" });
+    try {
+      const body = JSON.stringify({ action: "abandon_expired_operator", case_id: caseId });
+      const value = await this.request(`/api/investigations/${this.repo.id}/jobs/${job.job_id}/report`, "POST",
+        { "content-type": "application/json" }, body);
+      if (!object(value) || value.provider !== "controlled" || value.report_job_id !== report.report_job_id || value.status !== "cancelled")
+        throw new Error("Invalid report submission response.");
+      if (epoch === this.epoch) {
+        this.update({ controlledOperator: null });
+        await this.loadResults(epoch, false);
+        if (epoch === this.epoch) this.update({ notice: "Expired request cancelled. Start a new investigation for a separate approval." });
+      }
+    } catch (error) { this.failed(error, epoch); }
+    finally { if (epoch === this.epoch) this.submitting = false; }
+  }
   async previewControlled(caseId: ControlledReportCase) {
     const job = this.state.job;
     if (!job || job.status !== "completed" || job.operation !== "code_evidence" || !this.state.evidence ||
