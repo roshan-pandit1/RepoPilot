@@ -366,7 +366,7 @@ def template(root):
         context={'title': case['title'], 'body': case['body'], 'labels': [], 'comments': [],
                  'state': 'open', 'created_at': '2026-01-01T00:00:00Z',
                  'updated_at': '2026-01-01T00:00:00Z', 'truncation': {}},
-        snapshot_id=snapshot, commit_sha=COMMIT, evidence=evidence)
+        snapshot_id=snapshot, commit_sha=COMMIT, evidence=evidence, repository_name=REPOSITORY)
     return disclosure(root, model_request(package), experiment_id='55555555-5555-4555-8555-555555555555',
                       job_id='66666666-6666-4666-8666-666666666666')
 
@@ -477,7 +477,8 @@ def prepare_review(factory, root, *, experiment_id, job_id, session=None, expect
         evidence = evidence_inputs(db, parent, snapshot)
         context = build_context(issue, [], 902, REPOSITORY, 5, get_settings())
         package = build_package(investigation_id=parent.id, repository_id=902, issue_id=990, issue_number=5,
-            context=context, snapshot_id=snapshot.id, commit_sha=COMMIT, evidence=evidence)
+            context=context, snapshot_id=snapshot.id, commit_sha=COMMIT, evidence=evidence,
+            repository_name=REPOSITORY)
     return disclosure(root, model_request(package), experiment_id=experiment_id, job_id=job_id)
 
 

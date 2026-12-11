@@ -4,10 +4,10 @@ import { useEffect, useRef, useState } from "react";
 import type { Repository } from "@/lib/types";
 import { PatchProposals } from "@/components/patch-proposals";
 import { InvestigationController, safeCitation, safeIssueUrl, validIssueOrigin } from "@/lib/investigation-client";
-import type { Citation, Evidence, InvestigationView, IssueContext, IssueOrigin, Job, ReportEnvelope } from "@/lib/investigation-client";
+import type { Citation, ControlledReportCase, Evidence, InvestigationView, IssueContext, IssueOrigin, Job, ReportEnvelope } from "@/lib/investigation-client";
 
 const blank: InvestigationView = { context: null, job: null, evidence: null, report: null,
-  reportMissing: false, acceptedJobId: null, busy: "", error: "", notice: "" };
+  reportMissing: false, controlledPreview: null, controlledOperator: null, acceptedJobId: null, busy: "", error: "", notice: "" };
 const label: Record<string, string> = { queued: "Queued", running: "Running", completed: "Completed",
   failed: "Failed", cancelled: "Cancelled or access denied" };
 const safeErrors: Record<string, string> = { repository_unavailable: "Repository access is unavailable.",
@@ -17,6 +17,7 @@ const safeErrors: Record<string, string> = { repository_unavailable: "Repository
   worker_timeout: "The worker timed out and may retry.", database_temporarily_unavailable: "Storage is temporarily unavailable.",
   github_verification_unavailable: "GitHub access could not be verified.", invalid_evidence: "The evidence could not be verified.",
   model_output_invalid: "The report response was invalid.", model_output_too_large: "The report response was too large.",
+  approval_expired: "The approval expired. Start a new investigation for a separate approval.",
   model_not_enabled: "The selected report provider is disabled.",
   budget_exhausted: "The report experiment budget is exhausted.",
   budget_unavailable: "The report experiment is unavailable.",
@@ -106,14 +107,20 @@ function TextList({ title, items }: { title: string; items: string[] }) {
 
 export function InvestigationReport({ envelope, repository }: { envelope: ReportEnvelope; repository: Repository }) {
   if (envelope.status !== "completed" || !envelope.report) return <section aria-label="Report status" className="rounded-xl border border-edge p-4">
-    <h3 className="font-semibold">Report {label[envelope.status]}</h3>
+    <h3 className="font-semibold">Report {envelope.status === "held" ?
+      envelope.approval_state === "expired" ? "approval expired" :
+      envelope.approval_state === "unavailable" ? "approval unavailable" : "awaiting approval" : label[envelope.status]}</h3>
+    {envelope.status === "held" && (envelope.approval_state === "expired" || envelope.approval_state === "unavailable") &&
+      <p role="alert" className="mt-2 text-sm text-red-300">This report cannot be released.</p>}
     {(envelope.status === "failed" || envelope.status === "cancelled") && <p role="alert" className="mt-2 text-sm text-red-300">The report could not be completed.</p>}
     {safeError(envelope.error_code) && <p className="mt-2 text-xs text-muted">{safeError(envelope.error_code)}</p>}
   </section>;
   const report = envelope.report;
   return <section aria-label="Investigation report" className="rounded-xl border border-amber-400/30 bg-amber-950/30 p-4 sm:p-5">
     <p className="text-xs font-bold tracking-wide text-amber-200">{report.provider === "mock"
-      ? "MOCK REPORT — DEMONSTRATION ONLY" : "MODEL-GENERATED REPORT — HUMAN REVIEW REQUIRED"}</p>
+      ? "MOCK REPORT — DEMONSTRATION ONLY" : report.context_metadata?.execution_mode === "controlled"
+        ? "CONTROLLED TEST RESPONSE — NO MODEL INFERENCE" : report.provider === "ollama"
+        ? "LOCAL MODEL REPORT — HUMAN REVIEW REQUIRED" : "MODEL-GENERATED REPORT — HUMAN REVIEW REQUIRED"}</p>
     <h3 className="mt-2 text-lg font-semibold">Investigation report</h3>
     <p className="mt-1 text-xs text-muted">{report.provider} · {report.model} · {date(report.created_at)}</p>
     <p className="mt-3 text-sm text-body">{report.disclaimer}</p>
@@ -130,6 +137,9 @@ export function InvestigationReport({ envelope, repository }: { envelope: Report
     <TextList title="Missing evidence" items={report.missing_evidence} /><TextList title="Next diagnostic steps" items={report.next_steps} />
     <TextList title="Warnings and limitations" items={report.warnings} />
     {(report.input_truncated || report.snapshot_partial) && <p className="mt-3 text-xs text-amber-200">The input or source snapshot was incomplete.</p>}
+    {!!report.context_metadata?.omitted_evidence_ids.length && <p className="mt-2 text-xs text-amber-200">
+      The model context did not include {report.context_metadata.omitted_evidence_ids.length} evidence range(s).
+    </p>}
   </section>;
 }
 
@@ -224,7 +234,7 @@ export function parseHistory(value: unknown): HistoryPage {
         states.includes(item.status) && typeof item.created_at === "string" && item.created_at.length <= 64 &&
         typeof item.updated_at === "string" && item.updated_at.length <= 64 && Number.isInteger(item.attempts) && item.attempts >= 0 &&
         Number.isInteger(item.evidence_count) && item.evidence_count >= 0 && item.evidence_count <= 30 &&
-        (item.report_status === null || states.includes(item.report_status)) &&
+        (item.report_status === null || item.report_status === "held" || states.includes(item.report_status)) &&
         ["code_evidence", "mock_orchestration"].includes(item.operation) &&
         (item.issue_origin === undefined || item.issue_origin === null || validIssueOrigin(item.issue_origin, item.issue_number)))) throw new Error("Invalid history");
   return page;
@@ -275,7 +285,7 @@ export function InvestigationHistory({ repository, onOpen, disabled = false }: {
     {page && (page.items.length === 0 ? <p className="mt-4 text-sm text-muted">No investigations found for this selection.</p> :
       <ul className="mt-4 space-y-3">{page.items.map(item => <li key={item.job_id} className="rounded-lg border border-edge p-3">
         <div className="flex flex-wrap items-start justify-between gap-2"><div className="min-w-0"><p className="break-words text-sm font-semibold">{item.issue_origin ? `Upstream issue ${item.issue_origin.repository}#${item.issue_number}` : `Issue #${item.issue_number}`}{item.issue_title ? ` · ${item.issue_title}` : ""}</p>
-          <p className="mt-1 text-xs text-muted">{label[item.status]} · {item.evidence_count} evidence · {item.attempts} attempts · Report: {item.report_status ? label[item.report_status] : "Not generated"}</p></div>
+          <p className="mt-1 text-xs text-muted">{label[item.status]} · {item.evidence_count} evidence · {item.attempts} attempts · Report: {item.report_status === "held" ? "Awaiting approval" : item.report_status ? label[item.report_status] : "Not generated"}</p></div>
           <button type="button" className="button" disabled={disabled} onClick={() => onOpen(item)} aria-label={`Open investigation for issue ${item.issue_number}, job ${item.job_id}`}>Open investigation</button></div>
         <p className="mt-2 break-all font-mono text-xs text-muted">{item.job_id}</p><p className="mt-1 text-xs text-muted">Created {date(item.created_at)} · Updated {date(item.updated_at)}</p>
       </li>)}</ul>)}
@@ -285,11 +295,13 @@ export function InvestigationHistory({ repository, onOpen, disabled = false }: {
   </section>;
 }
 
-export function InvestigationWorkspace({ repository, selectedIssue }: { repository: Repository; selectedIssue?: { number: number } }) {
+export function InvestigationWorkspace({ repository, selectedIssue, controlledReports = false }: {
+  repository: Repository; selectedIssue?: { number: number }; controlledReports?: boolean }) {
   const controller = useRef<InvestigationController | null>(null);
   const [view, setView] = useState<InvestigationView>(blank);
   const [issue, setIssue] = useState("");
   const [jobId, setJobId] = useState("");
+  const [controlledCase, setControlledCase] = useState<ControlledReportCase>("exact_function");
   useEffect(() => {
     const instance = new InvestigationController({ id: repository.id, full_name: repository.full_name, enabled: repository.enabled });
     controller.current = instance;
@@ -318,6 +330,7 @@ export function InvestigationWorkspace({ repository, selectedIssue }: { reposito
       <button className="button" disabled={view.busy === "issue"}>{view.busy === "issue" ? "Loading…" : "Load issue"}</button>
     </form>
     {view.error && <p role="alert" className="mt-4 rounded-lg bg-red-950/45 p-3 text-sm text-red-300">{view.error}</p>}
+    {view.error.startsWith("This request conflicts") && <button type="button" className="button mt-2" onClick={() => controller.current?.discardPendingRequest(issue)}>Discard saved retry</button>}
     {view.acceptedJobId && !view.job && <p className="mt-3 break-all text-xs text-muted">Investigation job ID: <code>{view.acceptedJobId}</code>. Load the issue and open this ID to check its status.</p>}
     {view.notice && <p role="status" className="mt-4 rounded-lg bg-amber-950/45 p-3 text-sm text-amber-200">{view.notice}</p>}
     {view.busy === "job" && <p role="status" className="mt-4 text-sm text-muted">Loading investigation status…</p>}
@@ -333,6 +346,7 @@ export function InvestigationWorkspace({ repository, selectedIssue }: { reposito
             className="mt-1 block w-80 max-w-full rounded-lg border border-edge-strong px-3 py-2 font-mono text-xs" placeholder="Job UUID" /></label>
           <button className="button" disabled={!!view.busy}>Open job</button></form></details>
       {view.job && <><InvestigationStatus job={view.job} repository={repository} />
+        {["completed", "failed", "cancelled"].includes(view.job.status) && <button type="button" className="button" disabled={!!view.busy} onClick={() => { void controller.current?.loadIssue(issue); }}>Prepare another investigation</button>}
         {(view.job.status !== "completed" || view.job.operation === "mock_orchestration") && <button className="button" onClick={() => { void controller.current?.refreshJob(); }}>Refresh status</button>}
         {view.job.status === "completed" && view.job.operation === "code_evidence" && view.job.retrieval_status !== "snapshot_unavailable" && <>
           {view.evidence ? <EvidenceView evidence={view.evidence} repository={repository} /> : <button className="button" onClick={() => { void controller.current?.refreshResults(); }}>Refresh evidence and report</button>}
@@ -342,7 +356,44 @@ export function InvestigationWorkspace({ repository, selectedIssue }: { reposito
             key={view.job.job_id} repositoryId={repository.id} jobId={view.job.job_id}
             snapshotId={view.job.snapshot_id} commit={view.job.commit_sha} />}
           {view.reportMissing && !view.job.issue_origin && <div className="rounded-xl border border-edge p-4"><p className="text-sm text-muted">No report has been generated for this investigation.</p>
-            <button className="button mt-3" disabled={!!view.busy} onClick={() => { void controller.current?.generateReport(); }}>{view.busy === "report" ? "Submitting…" : "Generate report"}</button></div>}
+            <button className="button mt-3" disabled={!!view.busy} onClick={() => { void controller.current?.generateReport(); }}>{view.busy === "report" ? "Submitting…" : "Generate report"}</button>
+          </div>}
+          {controlledReports && (view.reportMissing || view.report?.status === "held") && <div className="rounded-xl border border-edge p-4">
+              <p className="text-sm font-medium">Controlled synthetic report test</p>
+              <p className="mt-1 text-xs text-muted">This uses a fixed test response. No model inference occurs.</p>
+              <label className="mt-2 block text-sm">Synthetic case
+                <select aria-label="Synthetic case" className="ml-2 rounded border border-edge px-2 py-1" value={controlledCase} disabled={!!view.busy}
+                  onChange={event => { setControlledCase(event.target.value as ControlledReportCase); controller.current?.clearControlledPreview(); controller.current?.clearControlledOperator(); }}>
+                  <option value="exact_function">Known synthetic defect</option>
+                  <option value="ambiguous">Competing explanations</option>
+                  <option value="no_evidence">Insufficient evidence</option>
+                </select>
+              </label>
+              {view.reportMissing && <button type="button" className="button mt-2" disabled={!!view.busy}
+                onClick={() => { void controller.current?.previewControlled(controlledCase); }}>Preview controlled report</button>
+              }
+              {view.controlledPreview && <div className="mt-3 text-xs text-muted">
+                <p>Request SHA-256: <code className="break-all">{view.controlledPreview.requestSha256}</code></p>
+                <button type="button" className="button mt-2" disabled={!!view.busy}
+                  onClick={() => { void controller.current?.confirmControlled(); }}>Confirm controlled report</button>
+              </div>}
+              {(view.reportMissing || view.report?.approval_state === "pending") && <button type="button" className="button mt-2 ml-2" disabled={!!view.busy}
+                onClick={() => { void controller.current?.prepareControlledOperator(controlledCase); }}>{view.reportMissing ? "Prepare held request" : "Review held request"}</button>}
+              {view.controlledOperator && <div className="mt-3 rounded border border-edge p-3 text-xs text-muted" aria-label="Controlled request review">
+                <p>This requests a controlled test response for the selected synthetic case. It will not run a model.</p>
+                <p className="mt-2">Approval must be recorded separately by the operator. Releasing does not grant approval.</p>
+                <p className="mt-2 break-all">Approval key: <code>{view.controlledOperator.approvalKey}</code></p>
+                <p className="break-all">Request SHA-256: <code>{view.controlledOperator.requestSha256}</code></p>
+                <p>Request size: {view.controlledOperator.requestBytes} bytes</p>
+                <button type="button" className="button mt-2" disabled={!!view.busy || view.report?.approval_state !== "pending"}
+                  onClick={() => { void controller.current?.releaseControlledOperator(); }}>Release approved controlled request</button>
+              </div>}
+              {view.report?.status === "held" && view.report.approval_state === "expired" && <div className="mt-3">
+                <p className="text-xs text-muted">Cancellation preserves this request. A new investigation and separate approval are required.</p>
+                <button type="button" className="button mt-2" disabled={!!view.busy}
+                  onClick={() => { void controller.current?.abandonExpiredControlledOperator(controlledCase); }}>Cancel expired request</button>
+              </div>}
+            </div>}
         </>}
       </>}
     </div>}

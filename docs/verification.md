@@ -1,5 +1,24 @@
 # Verification record
 
+## Phase 4A.3 local report preparation
+
+The isolated restored Ollama application, synthetic operator-approval
+primitives, affected tests and observed canary limits are documented in
+[Phase 4A.3 local report preparation](phase4a3-local-report-preparation.md).
+No inference was performed. Actual worker authorization and daemon isolation
+remain unverified.
+
+## Phase 4A.2 controlled report qualification
+
+The current controlled-report test path, supported-Node frontend checks,
+PostgreSQL regressions, browser evidence, runtime signature failure and
+remaining inference gates are recorded in
+[Phase 4A.2 local report stabilization](phase4a2-local-report-stabilization.md).
+Docker Desktop was unavailable during this run; the previously retained
+qualification container and volume could not be inspected. No model inference
+was performed, and the controlled test path is not an actual local-provider
+approval path.
+
 ## Orbital background frontend check
 
 The decorative canvas uses deterministic orbital strands and respects reduced motion and
@@ -6172,3 +6191,12 @@ passed; no live installation was configured.
 simulated revocation cleared displayed evidence. Exact evidence classes, counts,
 remaining risks and setup guidance are in
 [commercial-first-developer-pilot.md](commercial-first-developer-pilot.md).
+
+## Phase 4A.8 guest diagnostic
+
+An offline, no-model Apple Virtualization reference booted a minimal Linux
+shell and passed a fixed two-way virtio fixture. The earlier silent Debian
+kernel result remains unexplained; authenticated report transport and
+model-capable isolation remain blocked. Focused counts, sandbox limitations,
+failed attempts and reproduction details are in
+[phase4a8-linux-guest-transport.md](phase4a8-linux-guest-transport.md).

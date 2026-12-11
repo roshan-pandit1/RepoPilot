@@ -1,0 +1,39 @@
+services:
+  postgres:
+    networks: !override [phase1f]
+  redis:
+    networks: !override [phase1f]
+  api: &phase1f_api
+    networks: !override [phase1f]
+    volumes:
+      - ./apps/api/evaluation/fixtures/phase1f:/phase1e-fixture:ro
+    environment: &phase1f_env
+      APP_ENV: test
+      RP_PHASE1F_SYNTHETIC: '1'
+      RP_PHASE1F_PROJECT: repopilot-p1b-pvrwr70k
+      GITHUB_OAUTH_ENABLED: 'true'
+      GITHUB_APP_ID: '123'
+      GITHUB_CLIENT_ID: phase1f-synthetic
+      GITHUB_CLIENT_SECRET: ${PHASE1F_CLIENT_SECRET:?}
+      GITHUB_TOKEN_ENCRYPTION_KEY: ${PHASE1F_FERNET_KEY:?}
+      GITHUB_CALLBACK_URL: http://localhost:13000/api/auth/callback
+      WEB_ORIGIN: http://localhost:13000
+      INVESTIGATION_PROVIDER: mock
+      INVESTIGATION_REAL_ENABLED: 'false'
+      INVESTIGATION_PAID_BACKGROUND_ENABLED: 'false'
+      INVESTIGATION_COUNT_EXTERNAL_ENABLED: 'false'
+      PATCH_LOCAL_MODEL_ENABLED: 'false'
+      PATCH_PROPOSALS_ENABLED: 'false'
+      PR_REVIEWS_ENABLED: 'false'
+    command: [uvicorn, 'evaluation.phase1f_bootstrap:app', '--host', '0.0.0.0', '--port', '8000', '--no-access-log']
+  worker:
+    <<: *phase1f_api
+    command: [celery, '-A', 'evaluation.phase1f_bootstrap:celery', worker, '--loglevel=INFO', '--concurrency=1', '--without-gossip', '--without-mingle']
+  dispatcher:
+    <<: *phase1f_api
+    command: [python, '-m', evaluation.phase1f_bootstrap]
+  web:
+    networks: !override [phase1f]
+networks:
+  phase1f:
+    internal: true

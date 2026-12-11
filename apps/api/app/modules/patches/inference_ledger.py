@@ -8,7 +8,7 @@ remote HTTP server cannot provide exactly-once execution.
 from __future__ import annotations
 
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
 import os
@@ -29,6 +29,28 @@ _KEYS = {"version", "tenant_id", "target_repository_id", "target_repository_name
          "origin_repository_name", "issue_id", "issue_number", "issue_body_sha256", "commit_sha", "investigation_id",
          "snapshot_id", "manifest_sha256", "evidence", "sources", "model", "model_sha256", "endpoint",
          "timeout_seconds", "input_bytes", "output_bytes", "request_sha256", "request_bytes", "transport"}
+_REPORT_KEYS = _KEYS | {"provider", "operation", "dataset_sha256", "case_id", "scope", "issued_at",
+                        "expires_at", "max_requests"}
+_BOUND_REPORT_KEYS = _REPORT_KEYS | {"report_job_id", "report_user_id", "session_binding_sha256",
+                                    "approval_purpose"}
+_REPORT_DATASET = "8c0cf26291fc15c2f3fcba3c84ec2d82e7f9f382150b4fc74176d5a7b6eeb615"
+_REPORT_CASES = {
+    "exact_function": ("process_sync fails", "The named function is involved."),
+    "ambiguous": ("Repository access is unavailable", "Several modules may be involved."),
+    "no_evidence": ("No indexed source found", ""),
+}
+_REPORT_PATHS = {"src/tasks.py", "src/other.py"}
+# Hashes cover the exact sanitized excerpts, not the original fixture files.
+# The original bytes and both identities are recorded in the fixture manifest.
+_REPORT_SOURCES = {
+    "src/tasks.py": (146, "c9e558f87c10fe7e606b4f5bf49104b0c0bc481820b9c6fb5eb8acbcc173674b"),
+    "src/other.py": (63, "703c7e8af53315e7a128893006ae0d57393a4e9dfd692fdea1355dff86c3e90d"),
+}
+_REPORT_CASE_PATHS = {
+    "exact_function": {"src/tasks.py"},
+    "ambiguous": {"src/tasks.py", "src/other.py"},
+    "no_evidence": set(),
+}
 
 
 class LedgerError(ValueError):
@@ -52,9 +74,18 @@ def _hex(value):
 
 def canonical_identity(identity: dict) -> bytes:
     """Validate and canonically serialize the complete approval identity, without source text."""
-    if not isinstance(identity, dict) or set(identity) != _KEYS:
+    if not isinstance(identity, dict):
         raise LedgerError("identity_invalid")
-    if (identity["version"] != "pilot-inference-identity-v1"
+    version = identity.get("version")
+    report_scope = version in {"pilot-report-inference-identity-v1", "pilot-report-operator-identity-v2"}
+    expected_keys = _BOUND_REPORT_KEYS if version == "pilot-report-operator-identity-v2" else (
+        _REPORT_KEYS if report_scope else _KEYS)
+    if set(identity) != expected_keys:
+        raise LedgerError("identity_invalid")
+    if (identity["version"] not in {"pilot-inference-identity-v1", "pilot-report-inference-identity-v1",
+                                     "pilot-report-operator-identity-v2"}
+            or (report_scope and not _valid_report_scope(identity))
+            or (version == "pilot-report-operator-identity-v2" and not _valid_bound_report(identity))
             or not all(_id(identity[k]) for k in ("tenant_id", "target_repository_id", "origin_repository_id", "issue_id", "issue_number"))
             or not all(isinstance(identity[k], str) and _NAME.fullmatch(identity[k]) for k in ("target_repository_name", "origin_repository_name"))
             or not all(_hex(identity[k]) for k in ("issue_body_sha256", "manifest_sha256", "model_sha256", "request_sha256"))
@@ -63,8 +94,8 @@ def canonical_identity(identity: dict) -> bytes:
             or not isinstance(identity["model"], str) or not _MODEL.fullmatch(identity["model"])
             or "cloud" in identity["model"].lower() or identity["endpoint"] != "http://127.0.0.1:11434"
             or type(identity["timeout_seconds"]) is not int or not 1 <= identity["timeout_seconds"] <= 30
-            or type(identity["input_bytes"]) is not int or not 1 <= identity["input_bytes"] <= 524288
-            or type(identity["output_bytes"]) is not int or not 1 <= identity["output_bytes"] <= 307200
+            or type(identity["input_bytes"]) is not int or not 1 <= identity["input_bytes"] <= (16384 if report_scope else 524288)
+            or type(identity["output_bytes"]) is not int or not 1 <= identity["output_bytes"] <= (65536 if report_scope else 307200)
             or type(identity["request_bytes"]) is not int or not 1 <= identity["request_bytes"] <= identity["input_bytes"]
             or not isinstance(identity["transport"], dict)
             or set(identity["transport"]) != {"cloud_disabled", "deny_nonloopback", "follow_redirects", "trust_env"}
@@ -74,7 +105,10 @@ def canonical_identity(identity: dict) -> bytes:
             or identity["transport"]["trust_env"] is not False):
         raise LedgerError("identity_invalid")
     sources, evidence = identity["sources"], identity["evidence"]
-    if not isinstance(sources, list) or not 1 <= len(sources) <= 5 or not isinstance(evidence, list) or not 1 <= len(evidence) <= 30:
+    min_items = 0 if report_scope else 1
+    if (not isinstance(sources, list) or not min_items <= len(sources) <= 5
+            or not isinstance(evidence, list) or not min_items <= len(evidence) <= 30
+            or report_scope and bool(sources) != bool(evidence)):
         raise LedgerError("identity_invalid")
     paths = set()
     for item in sources:
@@ -84,6 +118,12 @@ def canonical_identity(identity: dict) -> bytes:
                 or not _hex(item["sha256"])):
             raise LedgerError("identity_invalid")
         paths.add(item["path"])
+    if report_scope:
+        case_paths = _REPORT_CASE_PATHS.get(identity.get("case_id"))
+        if (case_paths is None or paths != case_paths
+                or any((item["byte_length"], item["sha256"]) != _REPORT_SOURCES.get(item["path"])
+                       for item in sources)):
+            raise LedgerError("identity_invalid")
     ids = set()
     for item in evidence:
         if (not isinstance(item, dict) or set(item) != {"id", "path", "start_line", "end_line", "fingerprint"}
@@ -92,10 +132,57 @@ def canonical_identity(identity: dict) -> bytes:
                 or not 1 <= item["start_line"] <= item["end_line"] or not _hex(item["fingerprint"])):
             raise LedgerError("identity_invalid")
         ids.add(item["id"])
+    if report_scope:
+        expected_ranges = {} if identity.get("case_id") == "no_evidence" else {"src/tasks.py": (1, 4)}
+        if identity.get("case_id") == "ambiguous":
+            expected_ranges["src/other.py"] = (1, 2)
+        for item in evidence:
+            if (item["path"] not in _REPORT_PATHS
+                    or (item["start_line"], item["end_line"]) != expected_ranges.get(item["path"])
+                    or item["fingerprint"] != _REPORT_SOURCES[item["path"]][1]):
+                raise LedgerError("identity_invalid")
+        if {item["path"] for item in evidence} != set(expected_ranges):
+            raise LedgerError("identity_invalid")
     try:
         return json.dumps(identity, ensure_ascii=True, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("ascii")
     except (TypeError, ValueError, UnicodeError):
         raise LedgerError("identity_invalid") from None
+
+
+def _valid_report_scope(identity: dict) -> bool:
+    """Local report approvals are limited to the frozen, synthetic three-case packet."""
+    try:
+        issued = datetime.fromisoformat(identity["issued_at"].replace("Z", "+00:00"))
+        expires = datetime.fromisoformat(identity["expires_at"].replace("Z", "+00:00"))
+        now = datetime.now(timezone.utc)
+        case = identity["case_id"]
+        if (identity["operation"] != "investigation_report" or identity["scope"] != "synthetic_only"
+                or identity["dataset_sha256"] != _REPORT_DATASET or case not in _REPORT_CASES
+                or type(identity["max_requests"]) is not int or identity["max_requests"] != 1
+                or not isinstance(identity["issued_at"], str) or not isinstance(identity["expires_at"], str)
+                or issued.tzinfo is None or expires.tzinfo is None or issued > now
+                or not timedelta(seconds=1) <= expires - issued <= timedelta(minutes=15)
+                or expires <= now or identity["provider"] != "ollama"
+                or identity["model"] != "qwen2.5-coder:7b"
+                or identity["model_sha256"] != "dae161e27b0e90dd1856c8bb3209201fd6736d8eb66298e75ed87571486f4364"
+                or identity["timeout_seconds"] > 30 or identity["input_bytes"] > 16384
+                or identity["output_bytes"] > 65536
+                or identity["target_repository_name"] not in {"synthetic/report-fixture", "alice/public"}
+                or identity["origin_repository_name"] != identity["target_repository_name"]
+                or identity["target_repository_id"] != 902 or identity["origin_repository_id"] != 902
+                or identity["issue_id"] != 990 or identity["issue_number"] != 5
+                or identity["commit_sha"] != "a" * 40):
+            return False
+        return True
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return False
+
+
+def _valid_bound_report(identity: dict) -> bool:
+    """A distinct identity prevents controlled test consent becoming operator consent."""
+    return (_uuid(identity.get("report_job_id")) and _id(identity.get("report_user_id"))
+            and _hex(identity.get("session_binding_sha256"))
+            and identity.get("approval_purpose") == "operator-synthetic-report-only")
 
 
 def _stamp():

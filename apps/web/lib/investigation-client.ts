@@ -25,19 +25,30 @@ export type Citation = { chunk_id: string; snapshot_id: string; commit_sha: stri
   symbol: string | null; start_line: number; end_line: number; url: string };
 export type Hypothesis = { title: string; explanation: string; observations: string[]; missing_or_contradictory: string[];
   evidence: Citation[]; contradictory_evidence: Citation[]; support_status: "speculative" | "unsupported"; uncertainty: "high" };
+export type ReportContextMetadata = { version: "ollama-report-context-v1"; input_token_estimate: number;
+  input_token_budget: 4096; output_token_reserve: 1024; omitted_evidence_ids: string[];
+  execution_mode?: "controlled" | null };
 export type Report = { investigation_id: string; repository_id: string; issue_id: string; issue_number: number;
-  snapshot_id: string; commit_sha: string; provider: "mock" | "openai"; model: "deterministic-v1" | "gpt-5.6-terra"; status: "completed";
+  snapshot_id: string; commit_sha: string; provider: "mock" | "openai" | "ollama";
+  model: "deterministic-v1" | "gpt-5.6-terra" | "qwen2.5-coder:7b"; status: "completed";
   summary: string; hypotheses: Hypothesis[]; missing_evidence: string[]; next_steps: string[]; warnings: string[];
-  disclaimer: string; input_truncated: boolean; snapshot_partial: boolean; created_at: string };
-export type ReportEnvelope = { report_job_id: string; status: JobState; attempts: number;
-  error_code: string | null; report: Report | null };
+  disclaimer: string; input_truncated: boolean; snapshot_partial: boolean;
+  context_metadata: ReportContextMetadata | null; created_at: string };
+export type ReportEnvelope = { report_job_id: string; status: JobState | "held"; attempts: number;
+  error_code: string | null; approval_state?: "pending" | "expired" | "unavailable" | null; report: Report | null };
+export type ControlledReportCase = "exact_function" | "ambiguous" | "no_evidence";
+export type ControlledReportPreview = { caseId: ControlledReportCase; requestSha256: string; jobId: string };
+export type ControlledOperatorReview = { caseId: ControlledReportCase; requestSha256: string; approvalKey: string;
+  requestBytes: number; jobId: string; reportJobId: string };
 export type InvestigationView = { context: IssueContext | null; job: Job | null; evidence: Evidence | null;
-  report: ReportEnvelope | null; reportMissing: boolean; acceptedJobId: string | null; busy: string; error: string; notice: string };
+  report: ReportEnvelope | null; reportMissing: boolean; controlledPreview: ControlledReportPreview | null;
+  controlledOperator: ControlledOperatorReview | null;
+  acceptedJobId: string | null; busy: string; error: string; notice: string };
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const commit = /^[0-9a-f]{40}$/;
 const states = new Set(["queued", "running", "completed", "failed", "cancelled"]);
-const terminal = (s: JobState) => s === "completed" || s === "failed" || s === "cancelled";
+const terminal = (s: JobState | "held") => s === "completed" || s === "failed" || s === "cancelled";
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 const text = (value: unknown, max = 30000): value is string => typeof value === "string" && [...value].length <= max;
 const number = (value: unknown, min: number, max: number): value is number =>
@@ -162,8 +173,10 @@ function evidenceResponse(value: unknown, job: Job, repo: Repository): Evidence 
 }
 
 function reportResponse(value: unknown, job: Job, context: IssueContext, evidence: Evidence, repo: Repository): ReportEnvelope {
-  if (!object(value) || !validId(value.report_job_id) || !text(value.status, 20) || !states.has(value.status) ||
-      !number(value.attempts, 0, 100) || !(value.error_code === null || text(value.error_code, 80))) throw new Error("Invalid report response.");
+  if (!object(value) || !validId(value.report_job_id) || !text(value.status, 20) || !(states.has(value.status) || value.status === "held") ||
+      !number(value.attempts, 0, 100) || !(value.error_code === null || text(value.error_code, 80)) ||
+      !(value.approval_state === undefined || value.approval_state === null ||
+        ["pending", "expired", "unavailable"].includes(value.approval_state as string))) throw new Error("Invalid report response.");
   if (value.status !== "completed") {
     if (value.report !== null) throw new Error("Invalid report response.");
     return value as ReportEnvelope;
@@ -172,11 +185,23 @@ function reportResponse(value: unknown, job: Job, context: IssueContext, evidenc
   if (!object(r) || r.investigation_id !== job.job_id || r.repository_id !== repo.id || r.issue_id !== context.issue_id ||
       r.issue_number !== context.number || r.snapshot_id !== job.snapshot_id || r.commit_sha !== job.commit_sha ||
       !((r.provider === "mock" && r.model === "deterministic-v1") ||
-        (r.provider === "openai" && r.model === "gpt-5.6-terra")) || r.status !== "completed" ||
+        (r.provider === "openai" && r.model === "gpt-5.6-terra") ||
+        (r.provider === "ollama" && r.model === "qwen2.5-coder:7b")) || r.status !== "completed" ||
       !text(r.summary, 600) || !text(r.disclaimer, 300) || !text(r.created_at, 64) ||
       !Array.isArray(r.hypotheses) || r.hypotheses.length > 3 || !strings(r.missing_evidence, 4) ||
       !strings(r.next_steps, 4) || !strings(r.warnings, 4) || typeof r.input_truncated !== "boolean" ||
       typeof r.snapshot_partial !== "boolean") throw new Error("Invalid report response.");
+  // Older report responses predate context metadata. Normalize that absence
+  // for legacy providers while still requiring it for local model reports.
+  const metadata = r.context_metadata ?? null;
+  if (metadata !== null && (!object(metadata) || metadata.version !== "ollama-report-context-v1" ||
+      !(metadata.execution_mode === undefined || metadata.execution_mode === null || metadata.execution_mode === "controlled") ||
+      !number(metadata.input_token_estimate, 0, 4096) || metadata.input_token_budget !== 4096 ||
+      metadata.output_token_reserve !== 1024 || !Array.isArray(metadata.omitted_evidence_ids) ||
+      metadata.omitted_evidence_ids.length > 30 || !metadata.omitted_evidence_ids.every(validId) ||
+      new Set(metadata.omitted_evidence_ids).size !== metadata.omitted_evidence_ids.length))
+    throw new Error("Invalid report context metadata.");
+  if ((r.provider === "ollama") !== (metadata !== null)) throw new Error("Invalid report context metadata.");
   for (const h of r.hypotheses) {
     if (!object(h) || !text(h.title, 160) || !text(h.explanation, 500) || !strings(h.observations, 3) ||
         !strings(h.missing_or_contradictory, 3) || !Array.isArray(h.evidence) || h.evidence.length > 4 ||
@@ -192,7 +217,7 @@ function reportResponse(value: unknown, job: Job, context: IssueContext, evidenc
       seen.add(ref.chunk_id);
     }
   }
-  return value as ReportEnvelope;
+  return { ...value, report: { ...r, context_metadata: metadata } } as ReportEnvelope;
 }
 
 class RequestFailure extends Error {
@@ -205,7 +230,7 @@ type Timer = ReturnType<typeof setTimeout>;
 type Clock = { setTimeout: (callback: () => void, ms: number) => Timer; clearTimeout: (id: Timer) => void };
 const clock: Clock = { setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: id => clearTimeout(id) };
 const initial = (): InvestigationView => ({ context: null, job: null, evidence: null, report: null,
-  reportMissing: false, acceptedJobId: null, busy: "", error: "", notice: "" });
+  reportMissing: false, controlledPreview: null, controlledOperator: null, acceptedJobId: null, busy: "", error: "", notice: "" });
 
 export class InvestigationController {
   state: InvestigationView = initial();
@@ -251,11 +276,12 @@ export class InvestigationController {
     const id = this.timer.setTimeout(() => { this.timers.delete(id); this.scheduled = null; callback(); }, ms);
     this.scheduled = id; this.timers.add(id);
   }
-  private async request(url: string, method = "GET"): Promise<unknown> {
+  private async request(url: string, method = "GET", headers?: Record<string, string>, body?: string): Promise<unknown> {
     const controller = new AbortController(); this.controllers.add(controller);
     const timeout = this.timer.setTimeout(() => controller.abort(), 20000);
     try {
-      const response = await this.fetcher(url, { method, cache: "no-store", signal: controller.signal });
+      const response = await this.fetcher(url, { method, cache: "no-store", signal: controller.signal,
+        ...(headers ? { headers } : {}), ...(body !== undefined ? { body } : {}) });
       if (!response.ok) throw new RequestFailure(response.status);
       return await response.json();
     } finally { this.timer.clearTimeout(timeout); this.controllers.delete(controller); }
@@ -263,7 +289,9 @@ export class InvestigationController {
   private failed(error: unknown, epoch: number) {
     if (epoch !== this.epoch || this.disposed) return;
     const safe = new Set(["Invalid issue context response.", "Invalid investigation status response.", "Invalid evidence response.",
-      "Invalid report response.", "Invalid report citation.", "Invalid submission response.", "Invalid report submission response."]);
+      "Invalid report response.", "Invalid report context metadata.", "Invalid report citation.",
+      "Invalid submission response.", "Invalid report submission response.", "Invalid controlled report preview.",
+      "Approval is not available, expired, or the request changed. Reopen the investigation to check."]);
     const message = error instanceof RequestFailure ? error.message : error instanceof Error && error.name === "AbortError" ?
       "Request timed out. Please try again." : error instanceof Error && safe.has(error.message) ? error.message : "Request unavailable. Please try again.";
     // On any inability to revalidate, remove cached issue and source/report content.
@@ -280,17 +308,42 @@ export class InvestigationController {
       if (epoch === this.epoch) this.update({ context, busy: "", error: "" });
     } catch (error) { this.failed(error, epoch); }
   }
+  discardPendingRequest(rawIssue: string) {
+    const issue = issueNumber(rawIssue);
+    if (!issue) return;
+    try {
+      globalThis.sessionStorage.removeItem(`repopilot:investigation-request:v1:${this.repo.id}:${issue}`);
+      this.update({ error: "", notice: "Saved retry discarded. A new investigation may duplicate an earlier request." });
+    } catch { this.update({ error: "Unable to update saved retry state." }); }
+  }
   async submit() {
     const context = this.state.context;
     if (!context || this.submitting || this.state.job) return;
+    const storageKey = `repopilot:investigation-request:v1:${this.repo.id}:${context.number}`;
+    let requestKey: string;
+    try {
+      const saved = globalThis.sessionStorage.getItem(storageKey);
+      if (saved && !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(saved)) throw new Error();
+      requestKey = saved ?? globalThis.crypto.randomUUID();
+      globalThis.sessionStorage.setItem(storageKey, requestKey);
+    } catch {
+      this.update({ error: "Unable to safely retain this request. Enable session storage and try again." });
+      return;
+    }
     this.submitting = true; const epoch = this.epoch; this.update({ busy: "submit", error: "" });
     try {
-      const value = await this.request(`/api/investigations/${this.repo.id}/issues/${context.number}`, "POST");
+      const value = await this.request(`/api/investigations/${this.repo.id}/issues/${context.number}`, "POST",
+        { "Idempotency-Key": requestKey });
       if (!object(value) || !validId(value.job_id) || !text(value.status, 20) || !states.has(value.status)) throw new Error("Invalid submission response.");
-      if (epoch === this.epoch) { this.update({ busy: "job", acceptedJobId: value.job_id }); this.jobPolls = 0; await this.loadJob(value.job_id, epoch); }
+      if (epoch === this.epoch) {
+        try { if (globalThis.sessionStorage.getItem(storageKey) === requestKey) globalThis.sessionStorage.removeItem(storageKey); } catch { /* A stale key safely replays this job. */ }
+        this.update({ busy: "job", acceptedJobId: value.job_id }); this.jobPolls = 0; await this.loadJob(value.job_id, epoch);
+      }
     } catch (error) {
-      if (epoch === this.epoch && !(error instanceof RequestFailure && [401, 403, 404, 409, 422].includes(error.status))) {
-        this.cancel(); this.update({ ...initial(), error: "Submission may have reached the server. Check for an existing job before retrying." });
+      if (epoch === this.epoch && error instanceof RequestFailure && error.status === 409) {
+        this.cancel(); this.update({ ...initial(), error: "This request conflicts with current issue or snapshot state. Check history before discarding its saved retry." });
+      } else if (epoch === this.epoch && !(error instanceof RequestFailure && [401, 403, 404, 422].includes(error.status))) {
+        this.cancel(); this.update({ ...initial(), error: "Submission may have reached the server. Load this issue and retry to resume the same request." });
       } else this.failed(error, epoch);
     }
     finally { if (epoch === this.epoch) this.submitting = false; }
@@ -298,7 +351,7 @@ export class InvestigationController {
   async openJob(id: string) {
     if (!this.state.context) { this.update({ error: "Load the issue before opening an investigation." }); return; }
     if (!uuid.test(id)) { this.update({ error: "Enter a valid investigation job ID." }); return; }
-    this.cancel(); const epoch = this.epoch; this.jobPolls = 0; this.accessChecks = 0; this.update({ job: null, evidence: null, report: null,
+    this.cancel(); const epoch = this.epoch; this.jobPolls = 0; this.accessChecks = 0; this.update({ job: null, evidence: null, report: null, controlledPreview: null,
       reportMissing: false, acceptedJobId: id, busy: "job", error: "", notice: "" });
     await this.loadJob(id, epoch);
   }
@@ -386,8 +439,105 @@ export class InvestigationController {
     this.cancel(); this.submitting = true; const epoch = this.epoch; this.update({ busy: "report", error: "" });
     try {
       const value = await this.request(`/api/investigations/${this.repo.id}/jobs/${job.job_id}/report`, "POST");
-      if (!object(value) || !validId(value.report_job_id) || !text(value.status, 20) || !states.has(value.status) || !["mock", "openai"].includes(value.provider as string)) throw new Error("Invalid report submission response.");
+      if (!object(value) || !validId(value.report_job_id) || !text(value.status, 20) || !states.has(value.status) || !["mock", "openai", "ollama", "controlled"].includes(value.provider as string)) throw new Error("Invalid report submission response.");
       if (epoch === this.epoch) { this.reportPolls = 0; await this.loadResults(epoch, true); }
+    } catch (error) { this.failed(error, epoch); }
+    finally { if (epoch === this.epoch) this.submitting = false; }
+  }
+  clearControlledPreview() { this.update({ controlledPreview: null }); }
+  clearControlledOperator() { this.update({ controlledOperator: null }); }
+  async prepareControlledOperator(caseId: ControlledReportCase) {
+    const job = this.state.job, report = this.state.report;
+    if (!job || job.status !== "completed" || job.operation !== "code_evidence" || !this.state.evidence ||
+        !(this.state.reportMissing || (report?.status === "held" && report.approval_state === "pending")) || this.submitting ||
+        !["exact_function", "ambiguous", "no_evidence"].includes(caseId)) return;
+    this.cancel(); this.submitting = true; const epoch = this.epoch;
+    this.update({ busy: "report", error: "", controlledOperator: null });
+    try {
+      const body = JSON.stringify({ action: "prepare_operator", case_id: caseId });
+      const value = await this.request(`/api/investigations/${this.repo.id}/jobs/${job.job_id}/report`, "POST",
+        { "content-type": "application/json" }, body);
+      if (!object(value) || value.provider !== "controlled" || value.status !== "held" || !validId(value.report_job_id) ||
+          (report && report.report_job_id !== value.report_job_id) || typeof value.request_sha256 !== "string" ||
+          !/^[0-9a-f]{64}$/.test(value.request_sha256) || typeof value.approval_key !== "string" ||
+          !/^[0-9a-f]{64}$/.test(value.approval_key) || !number(value.request_bytes, 1, 65536))
+        throw new Error("Invalid controlled report preview.");
+      if (epoch === this.epoch) {
+        const review = { caseId, requestSha256: value.request_sha256, approvalKey: value.approval_key,
+          requestBytes: value.request_bytes, jobId: job.job_id, reportJobId: value.report_job_id };
+        this.reportPolls = 0;
+        await this.loadResults(epoch, true);
+        if (epoch === this.epoch && this.state.report?.status === "held" && this.state.report.report_job_id === review.reportJobId)
+          this.update({ controlledOperator: review });
+      }
+    } catch (error) { this.failed(error, epoch); }
+    finally { if (epoch === this.epoch) this.submitting = false; }
+  }
+  async releaseControlledOperator() {
+    const job = this.state.job, review = this.state.controlledOperator, report = this.state.report;
+    if (!job || !review || !report || report.status !== "held" || report.approval_state !== "pending" ||
+        report.report_job_id !== review.reportJobId || review.jobId !== job.job_id || !this.state.evidence || this.submitting) return;
+    this.cancel(); this.submitting = true; const epoch = this.epoch; this.update({ busy: "report", error: "" });
+    try {
+      const body = JSON.stringify({ action: "release_operator", case_id: review.caseId, request_sha256: review.requestSha256 });
+      const value = await this.request(`/api/investigations/${this.repo.id}/jobs/${job.job_id}/report`, "POST",
+        { "content-type": "application/json" }, body);
+      if (!object(value) || value.provider !== "controlled" || value.report_job_id !== review.reportJobId ||
+          !["queued", "running", "completed"].includes(value.status as string)) throw new Error("Invalid report submission response.");
+      if (epoch === this.epoch) { this.update({ controlledOperator: null }); this.reportPolls = 0; await this.loadResults(epoch, true); }
+    } catch (error) {
+      this.failed(error instanceof RequestFailure && error.status === 409 ?
+        new Error("Approval is not available, expired, or the request changed. Reopen the investigation to check.") : error, epoch);
+    } finally { if (epoch === this.epoch) this.submitting = false; }
+  }
+  async abandonExpiredControlledOperator(caseId: ControlledReportCase) {
+    const job = this.state.job, report = this.state.report;
+    if (!job || !report || report.status !== "held" || report.approval_state !== "expired" ||
+        !this.state.evidence || this.submitting || !["exact_function", "ambiguous", "no_evidence"].includes(caseId)) return;
+    this.cancel(); this.submitting = true; const epoch = this.epoch; this.update({ busy: "report", error: "" });
+    try {
+      const body = JSON.stringify({ action: "abandon_expired_operator", case_id: caseId });
+      const value = await this.request(`/api/investigations/${this.repo.id}/jobs/${job.job_id}/report`, "POST",
+        { "content-type": "application/json" }, body);
+      if (!object(value) || value.provider !== "controlled" || value.report_job_id !== report.report_job_id || value.status !== "cancelled")
+        throw new Error("Invalid report submission response.");
+      if (epoch === this.epoch) {
+        this.update({ controlledOperator: null });
+        await this.loadResults(epoch, false);
+        if (epoch === this.epoch) this.update({ notice: "Expired request cancelled. Start a new investigation for a separate approval." });
+      }
+    } catch (error) { this.failed(error, epoch); }
+    finally { if (epoch === this.epoch) this.submitting = false; }
+  }
+  async previewControlled(caseId: ControlledReportCase) {
+    const job = this.state.job;
+    if (!job || job.status !== "completed" || job.operation !== "code_evidence" || !this.state.evidence ||
+        !this.state.reportMissing || this.submitting || !["exact_function", "ambiguous", "no_evidence"].includes(caseId)) return;
+    this.cancel(); this.submitting = true; const epoch = this.epoch;
+    this.update({ busy: "report", error: "", controlledPreview: null });
+    try {
+      const body = JSON.stringify({ action: "preview", case_id: caseId });
+      const value = await this.request(`/api/investigations/${this.repo.id}/jobs/${job.job_id}/report`, "POST",
+        { "content-type": "application/json" }, body);
+      if (!object(value) || value.provider !== "controlled" || value.case_id !== caseId ||
+          typeof value.request_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(value.request_sha256) ||
+          value.message !== "Controlled synthetic test response; no model inference will occur.") throw new Error("Invalid controlled report preview.");
+      if (epoch === this.epoch) this.update({ busy: "", controlledPreview: { caseId, requestSha256: value.request_sha256, jobId: job.job_id } });
+    } catch (error) { this.failed(error, epoch); }
+    finally { if (epoch === this.epoch) this.submitting = false; }
+  }
+  async confirmControlled() {
+    const job = this.state.job, preview = this.state.controlledPreview;
+    if (!job || !preview || preview.jobId !== job.job_id || job.status !== "completed" ||
+        !this.state.evidence || !this.state.reportMissing || this.submitting) return;
+    this.cancel(); this.submitting = true; const epoch = this.epoch; this.update({ busy: "report", error: "" });
+    try {
+      const body = JSON.stringify({ action: "confirm", case_id: preview.caseId, request_sha256: preview.requestSha256 });
+      const value = await this.request(`/api/investigations/${this.repo.id}/jobs/${job.job_id}/report`, "POST",
+        { "content-type": "application/json" }, body);
+      if (!object(value) || !validId(value.report_job_id) || !text(value.status, 20) || !states.has(value.status) ||
+          value.provider !== "controlled") throw new Error("Invalid report submission response.");
+      if (epoch === this.epoch) { this.update({ controlledPreview: null }); this.reportPolls = 0; await this.loadResults(epoch, true); }
     } catch (error) { this.failed(error, epoch); }
     finally { if (epoch === this.epoch) this.submitting = false; }
   }

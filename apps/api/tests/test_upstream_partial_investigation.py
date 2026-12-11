@@ -130,3 +130,45 @@ def test_changed_upstream_issue_cannot_publish_evidence(client, factory, github_
         job = db.get(InvestigationJob, job_id)
         assert job.status == "cancelled" and job.error_code == "issue_changed"
     assert client.get(f"/v1/repositories/902/investigations/{job_id}/evidence").status_code == 409
+
+
+def test_upstream_request_identity_replays_after_completion_and_conflicts_across_operations(client, factory, github_auth):
+    from uuid import uuid4
+    from app.domain.models import InvestigationOutbox, InvestigationRequest
+    from sqlalchemy import func
+
+    payload = setup(client, github_auth)
+    key = str(uuid4())
+    headers = {**csrf(client), 'Idempotency-Key': key}
+    initial = client.post(URL, json=payload, headers=headers)
+    assert initial.status_code == 202
+    job_id = initial.json()['job_id']
+    assert client.post(URL, json=payload, headers=headers).json()['job_id'] == job_id
+    assert client.post('/v1/repositories/902/issues/5/investigations', headers=headers).status_code == 409
+    process_investigation(job_id, factory, github_auth)
+    with factory() as db:
+        assert db.get(InvestigationJob, job_id).status == 'completed', db.get(InvestigationJob, job_id).error_code
+    replay = client.post(URL, json=payload, headers=headers)
+    assert replay.status_code == 202 and replay.json()['job_id'] == job_id
+    with factory() as db:
+        assert db.scalar(select(func.count()).select_from(InvestigationJob)) == 1
+        assert db.scalar(select(func.count()).select_from(InvestigationRequest)) == 1
+        assert db.scalar(select(func.count()).select_from(InvestigationOutbox)) == 1
+    github_auth.include_repository = False
+    assert client.post(URL, json=payload, headers=headers).status_code == 404
+    github_auth.include_repository = True
+    new_request = client.post(URL, json=payload, headers={**csrf(client), 'Idempotency-Key': str(uuid4())})
+    assert new_request.status_code == 202 and new_request.json()['job_id'] != job_id
+
+
+def test_upstream_request_fingerprint_covers_source_configuration():
+    from app.modules.investigation.routes import UpstreamPartialRequest, _upstream_request_payload_hash
+    base = {"parent_repository_id": 903, "issue_id": 990, "issue_body_sha256": "a" * 64,
+            "commit_sha": "b" * 40, "branch": "main", "files": [
+                {"path": "z.py", "byte_length": 2, "sha256": "c" * 64, "git_blob_sha1": "d" * 40},
+                {"path": "a.py", "byte_length": 3, "sha256": "e" * 64, "git_blob_sha1": "f" * 40}]}
+    value = UpstreamPartialRequest.model_validate(base)
+    reordered = UpstreamPartialRequest.model_validate({**base, "files": list(reversed(base["files"]))})
+    changed = UpstreamPartialRequest.model_validate({**base, "branch": "other"})
+    assert _upstream_request_payload_hash(902, 5, value) == _upstream_request_payload_hash(902, 5, reordered)
+    assert _upstream_request_payload_hash(902, 5, value) != _upstream_request_payload_hash(902, 5, changed)

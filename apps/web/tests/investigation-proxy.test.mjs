@@ -178,7 +178,7 @@ test("report proxy forwards only validated paths and preserves authentication an
   const fetch = async (url, options) => { calls.push({ url, options }); return Response.json({ status: "queued" }, { status: 202 }); };
   const helper = load("lib/investigation-proxy.ts", { "server-only": {} }, fetch);
   const route = load("app/api/investigations/[repository]/jobs/[job]/report/route.ts",
-    { "@/lib/investigation-proxy": helper }, fetch);
+    { "@/lib/investigation-proxy": helper, "@/lib/server-api": { controlledReportEnabled: () => false } }, fetch);
   const id = "00000000-0000-4000-8000-000000000000";
   const context = { params: Promise.resolve({ repository: "902", job: id }) };
   const response = await route.POST(new Request("http://web", { method: "POST", headers: {
@@ -190,6 +190,44 @@ test("report proxy forwards only validated paths and preserves authentication an
   assert.doesNotMatch(await response.text(), /fixture|csrf/);
   const bad = await route.GET(new Request("http://web"), { params: Promise.resolve({ repository: "x", job: id }) });
   assert.equal(bad.status, 422); assert.equal(calls.length, 1);
+});
+
+test("controlled report proxy is test gated, bounded and validates the confirmation shape", async () => {
+  const calls = [];
+  const fetch = async (url, options) => { calls.push({ url, options }); return Response.json({ status: "queued" }, { status: 202 }); };
+  const helper = load("lib/investigation-proxy.ts", { "server-only": {} }, fetch);
+  let enabled = false;
+  const route = load("app/api/investigations/[repository]/jobs/[job]/report/route.ts",
+    { "@/lib/investigation-proxy": helper, "@/lib/server-api": { controlledReportEnabled: () => enabled } }, fetch);
+  const id = "11111111-1111-4111-8111-111111111111";
+  const context = { params: Promise.resolve({ repository: "902", job: id }) };
+  const req = value => new Request("http://web", { method: "POST", headers: {
+    cookie: "rp_session=fixture; rp_csrf=check", origin: "http://web", "content-type": "application/json" },
+    body: JSON.stringify(value) });
+  assert.equal((await route.POST(req({ action: "preview", case_id: "exact_function" }), context)).status, 404);
+  enabled = true;
+  const preview = { action: "preview", case_id: "exact_function" };
+  assert.equal((await route.POST(req(preview), context)).status, 202);
+  assert.equal(calls[0].options.body, JSON.stringify(preview));
+  assert.equal(calls[0].options.headers["x-csrf-token"], "check");
+  const confirm = { action: "confirm", case_id: "exact_function", request_sha256: "a".repeat(64) };
+  assert.equal((await route.POST(req(confirm), context)).status, 202);
+  assert.equal(calls[1].options.body, JSON.stringify(confirm));
+  const prepare = { action: "prepare_operator", case_id: "exact_function" };
+  const release = { action: "release_operator", case_id: "exact_function", request_sha256: "b".repeat(64) };
+  assert.equal((await route.POST(req(prepare), context)).status, 202);
+  assert.equal(calls[2].options.body, JSON.stringify(prepare));
+  assert.equal((await route.POST(req(release), context)).status, 202);
+  assert.equal(calls[3].options.body, JSON.stringify(release));
+  const abandon = { action: "abandon_expired_operator", case_id: "exact_function" };
+  assert.equal((await route.POST(req(abandon), context)).status, 202);
+  assert.equal(calls[4].options.body, JSON.stringify(abandon));
+  for (const bad of [{ ...preview, extra: "x" }, { ...confirm, request_sha256: "0" },
+    { ...preview, case_id: "other" }, { ...preview, extra: "x".repeat(600) },
+    { ...prepare, request_sha256: "a".repeat(64) }, { ...release, request_sha256: "0" },
+    { ...abandon, request_sha256: "a".repeat(64) }])
+    assert.equal((await route.POST(req(bad), context)).status, 422);
+  assert.equal(calls.length, 5);
 });
 
 
@@ -229,4 +267,23 @@ test("PR review proxy limits routes and forwards authenticated actions safely", 
   assert.equal((await route.GET(new Request("http://web/"), ctx(["../escape"])) ).status, 422);
   assert.equal((await route.GET(new Request("http://web/?token=private"), ctx([]))).status, 422);
   assert.equal(calls.length, 2);
+});
+
+
+test("submission forwards the request identity without exposing it on status reads", async () => {
+  const calls = []; const r = routes(async (url, options) => { calls.push({ url, options }); return Response.json({ status: "queued" }, { status: 202 }); });
+  const key = "11111111-1111-4111-8111-111111111111";
+  const headers = { "Idempotency-Key": key, cookie: "rp_session=fixture; rp_csrf=csrf", origin: "http://web" };
+  assert.equal((await r.submit.POST(new Request("http://web", { method: "POST", headers }), { params: Promise.resolve({ repository: "902", issue: "5" }) })).status, 202);
+  assert.equal(calls[0].options.headers["idempotency-key"], key);
+  await r.status.GET(new Request("http://web", { headers }), { params: Promise.resolve({ repository: "902", job: key }) });
+  assert.equal(calls[1].options.headers["idempotency-key"], undefined);
+});
+
+
+test("an explicitly empty request identity is forwarded for rejection, not downgraded to legacy", async () => {
+  const calls = []; const r = routes(async (url, options) => { calls.push({ url, options }); return Response.json({ detail: "invalid" }, { status: 422 }); });
+  const result = await r.submit.POST(new Request("http://web", { method: "POST", headers: { "Idempotency-Key": "" } }),
+    { params: Promise.resolve({ repository: "902", issue: "5" }) });
+  assert.equal(result.status, 422); assert.equal(calls[0].options.headers["idempotency-key"], "");
 });

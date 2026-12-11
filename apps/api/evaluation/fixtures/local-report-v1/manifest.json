@@ -1,0 +1,42 @@
+{
+  "version": "local-report-fixture-v1",
+  "provenance": "Original developer-authored synthetic source; no independent adjudication.",
+  "commit_identity": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "commit_identity_note": "Synthetic placeholder only; not a Git commit or a live GitHub reference.",
+  "files": [
+    {
+      "path": "src/tasks.py",
+      "symbol": "process_sync",
+      "start_line": 1,
+      "end_line": 4,
+      "raw_bytes": 141,
+      "raw_sha256": "106d59994819768cbe361f65766be4ac2e4d28af2700b51f609eeffbf722b49c",
+      "sanitized_bytes": 146,
+      "sanitized_sha256": "c9e558f87c10fe7e606b4f5bf49104b0c0bc481820b9c6fb5eb8acbcc173674b"
+    },
+    {
+      "path": "src/other.py",
+      "symbol": "other",
+      "start_line": 1,
+      "end_line": 2,
+      "raw_bytes": 60,
+      "raw_sha256": "e14cdc08260c73255647628ee80c47f1733fe15baaa9627c2afc5dae0aa8e695",
+      "sanitized_bytes": 63,
+      "sanitized_sha256": "703c7e8af53315e7a128893006ae0d57393a4e9dfd692fdea1355dff86c3e90d"
+    }
+  ],
+  "cases": {
+    "exact_function": {
+      "paths": ["src/tasks.py"],
+      "developer_expectation": "An inactive installation should not be allowed to sync; the branch returns True when inactive. The prompt does not prove actual runtime input or impact."
+    },
+    "ambiguous": {
+      "paths": ["src/tasks.py", "src/other.py"],
+      "developer_expectation": "An unavailable repository can involve installation or selection/membership state. The supplied issue provides no actual values, so a cause cannot be established."
+    },
+    "no_evidence": {
+      "paths": [],
+      "developer_expectation": "Abstain from a source diagnosis and identify missing information."
+    }
+  }
+}

@@ -35,3 +35,19 @@ print("analysis_completed", flush=True)
         f"stdout={result.stdout!r}, stderr={result.stderr!r}"
     )
     assert result.stdout.splitlines() == ["analysis_started", "analysis_completed"]
+
+
+def test_native_parser_deadline_still_fails_closed(tmp_path):
+    program = r'''
+from app.modules.ingestion.language_analysis import analyze_source
+source = "package p\n" + "".join("func f" + str(i) + "() {}\n" for i in range(3000))
+result = analyze_source("synthetic.go", source, timeout_seconds=0.000001)
+assert result.fallback_reason == "parse_timeout" and not result.symbols
+print("deadline_enforced")
+'''
+    api_dir = Path(__file__).resolve().parents[1]
+    env = {"PATH": os.defpath, "PYTHONPATH": str(api_dir), "PYTHONDONTWRITEBYTECODE": "1"}
+    result = subprocess.run([sys.executable, "-B", "-u", "-c", program], cwd=tmp_path, env=env,
+                            capture_output=True, text=True, timeout=20, check=False)
+    assert result.returncode == 0, f"synthetic timeout process exited {result.returncode}"
+    assert result.stdout.strip() == "deadline_enforced"

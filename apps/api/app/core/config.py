@@ -69,6 +69,10 @@ class Settings(BaseSettings):
     embedding_local_model_sha256: str = ""
     embedding_local_tokenizer_sha256: str = ""
     investigation_provider: Literal["mock", "openai"] = "mock"
+    # A controlled, in-process HTTP fixture for qualification only. It never
+    # permits a connection to a model server or real provider.
+    investigation_controlled_local_enabled: bool = False
+    investigation_controlled_ledger_dir: str = ""
     investigation_real_enabled: bool = False
     investigation_paid_background_enabled: bool = False
     investigation_openai_api_key: SecretStr = SecretStr("")
@@ -79,6 +83,12 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def secure_defaults(self):
+        if self.investigation_controlled_local_enabled:
+            from pathlib import Path
+            if (self.app_env != "test" or self.investigation_provider != "mock"
+                    or self.investigation_real_enabled or self.investigation_paid_background_enabled
+                    or not Path(self.investigation_controlled_ledger_dir).is_absolute()):
+                raise ValueError("Controlled local reports require an isolated test configuration")
         if self.pr_typescript_review_enabled and self.app_env == "production":
             raise ValueError("TypeScript review is not approved for production")
         if (not 1 <= self.patch_worker_lease_seconds <= 120

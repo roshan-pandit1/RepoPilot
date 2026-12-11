@@ -163,3 +163,31 @@ step. Capture redacted screenshots of history, completed evidence, an existing m
 CIE findings or abstention, and mobile layout. Never include session cookies, credentials,
 private issue text or sensitive source. A screenshot or a successful local check is not a
 public deployment or real-model diagnosis claim.
+
+
+## Phase 1 acceptance preflight — 2026-11-26
+
+**Verdict: BLOCKED.** This entry records a new preflight; earlier entries above are preserved as historical observations. No compatible already-running RepoPilot application could be identified. The listener and process checks did not find an application or database, and the Docker CLI was unavailable in the checked locations. Source HEAD was `d5f87bc9f161dcd2ba2c8d688eb0fc628bb162e2`; source migration head is `0022`. Running service versions, application URL/environment, runtime migration revision, authorized session, existing investigation availability and running-source compatibility are unverified. Historical identifiers and pinned source from earlier entries are not evidence that the data remain accessible.
+
+Evidence: [sanitized preflight](acceptance-evidence/phase1-2026-11-26/preflight.md). Original document SHA-256 before this appended entry: `464ff7a645066613df975c416548281ea93dcd50842891606eb0635fc60dc0ad`.
+
+| ID | Expected behavior | Actual observation | Result / limitation |
+| --- | --- | --- | --- |
+| P1-01 | Existing authorized investigation opens | No compatible running app or verified session | BLOCKED |
+| P1-02 | CIE returns finding or justified abstention | Endpoint not invoked; its GitHub reads and bounded child-analysis side effects were inspected in source | BLOCKED |
+| P1-03 | Evidence manifest validates | No accessible application/database | BLOCKED |
+| P1-04 | Source citations match pinned commit and ranges | Historical commit only; no current data examined | BLOCKED |
+| P1-05 | GitHub citation navigation succeeds | Browser not opened without a verified running instance | BLOCKED |
+| P1-06 | History reopens existing job | Browser not opened | BLOCKED |
+| P1-07 | Refresh preserves state | Browser not opened | BLOCKED |
+| P1-08 | Status filtering works | Browser not opened; source contains a status filter | BLOCKED |
+| P1-09 | Keyboard navigation works | Browser not opened | BLOCKED |
+| P1-10 | Copy controls work without contaminating user clipboard | Browser not opened | BLOCKED |
+| P1-11 | Layout works at 390px | Browser not opened | BLOCKED |
+| P1-12 | Loading, empty and error states are accurate | Browser not opened | BLOCKED |
+| P1-13 | No unexpected mutation or job requests | No browser/application requests made; server-side before/after counts unavailable | BLOCKED |
+| P1-14 | Browser console and failed requests reviewed | Browser not opened | BLOCKED |
+
+All entries share the sanitized preflight evidence above; none is a passed browser check. Before/after counts are unavailable because no application database was contacted. No unexpected application side effects were observed, but unchanged server-side counts cannot be claimed. No service, container or browser was started; no GitHub mutation, new job, report, index, patch, source change or migration was initiated.
+
+To resume, the user must provide an already-running compatible instance and its URL, an authorized session in a separate temporary browser context, an existing eligible investigation and repository identity, and a safe non-mutating way to verify the runtime migration revision and source/version compatibility. If a service must be started, restarted or migrated, that needs separate authorization. No credentials should be sent in chat.

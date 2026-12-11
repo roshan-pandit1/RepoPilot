@@ -1,8 +1,8 @@
 from datetime import datetime, timezone
 
 from sqlalchemy import (
-    JSON, BigInteger, Boolean, CheckConstraint, DateTime, ForeignKey,
-    ForeignKeyConstraint, Index, Integer, String, Text, UniqueConstraint, func, text,
+    JSON, BigInteger, Boolean, CheckConstraint, DDL, DateTime, ForeignKey,
+    ForeignKeyConstraint, Index, Integer, String, Text, UniqueConstraint, event, func, text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from app.infra.vector_type import Vector
@@ -395,6 +395,8 @@ class InvestigationJob(Base):
     source_repository_name: Mapped[str | None] = mapped_column(String(250))
     retrieval_warning: Mapped[str | None] = mapped_column(String(40))
     query_version: Mapped[str | None] = mapped_column(String(30))
+    evidence_manifest_version: Mapped[str] = mapped_column(String(20), nullable=False,
+        default="evidence-v1", server_default="evidence-v1")
     query_limit: Mapped[int | None] = mapped_column(Integer)
     per_query_limit: Mapped[int | None] = mapped_column(Integer)
     evidence_limit: Mapped[int | None] = mapped_column(Integer)
@@ -422,10 +424,57 @@ class InvestigationJob(Base):
         CheckConstraint("(operation = 'mock_orchestration' AND snapshot_id IS NULL AND snapshot_commit_sha IS NULL AND source_repository_name IS NULL AND query_version IS NULL) OR (operation = 'code_evidence' AND snapshot_id IS NOT NULL AND snapshot_commit_sha IS NOT NULL AND source_repository_name IS NOT NULL AND query_version IS NOT NULL AND query_limit IS NOT NULL AND query_limit BETWEEN 1 AND 3 AND per_query_limit IS NOT NULL AND per_query_limit BETWEEN 1 AND 20 AND evidence_limit IS NOT NULL AND evidence_limit BETWEEN 1 AND 30 AND query_body_limit IS NOT NULL AND query_body_limit BETWEEN 1 AND 4000)", name="ck_investigation_operation_snapshot"),
         CheckConstraint("issue_number > 0 AND issue_id > 0 AND attempts >= 0"),
         CheckConstraint("status IN ('queued', 'running', 'completed', 'failed', 'cancelled')"),
+        CheckConstraint("evidence_manifest_version IN ('evidence-v1', 'evidence-v2')",
+                        name="ck_investigation_manifest_version"),
         Index("uq_investigation_active", "tenant_id", "user_id", "repository_id",
               func.coalesce(issue_origin_repository_id, repository_id), "issue_number", unique=True,
               postgresql_where=text("status IN ('queued', 'running')"),
               sqlite_where=text("status IN ('queued', 'running')")),
+    )
+
+
+# `create_all` is used only by isolated tests. Production uses the Alembic chain through 0025.
+# The version is selected at INSERT; immutable afterward to prevent a v2 job
+# from being downgraded into the legacy missing-manifest compatibility path.
+event.listen(InvestigationJob.__table__, 'after_create', DDL('''
+CREATE FUNCTION repopilot_immutable_evidence_version() RETURNS trigger AS $$
+BEGIN
+  IF NEW.evidence_manifest_version IS DISTINCT FROM OLD.evidence_manifest_version THEN
+    RAISE EXCEPTION 'evidence manifest version is immutable' USING ERRCODE = '23514';
+  END IF;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql
+''').execute_if(dialect='postgresql'))
+event.listen(InvestigationJob.__table__, 'after_create', DDL('''
+CREATE TRIGGER trg_immutable_evidence_version BEFORE UPDATE OF evidence_manifest_version
+ON investigation_jobs FOR EACH ROW EXECUTE FUNCTION repopilot_immutable_evidence_version()
+''').execute_if(dialect='postgresql'))
+event.listen(InvestigationJob.__table__, 'after_drop', DDL(
+    'DROP FUNCTION IF EXISTS repopilot_immutable_evidence_version()').execute_if(dialect='postgresql'))
+event.listen(InvestigationJob.__table__, 'after_create', DDL('''
+CREATE TRIGGER trg_immutable_evidence_version BEFORE UPDATE OF evidence_manifest_version
+ON investigation_jobs FOR EACH ROW
+WHEN OLD.evidence_manifest_version IS NOT NEW.evidence_manifest_version
+BEGIN SELECT RAISE(ABORT, 'evidence manifest version is immutable'); END
+''').execute_if(dialect='sqlite'))
+
+
+class InvestigationRequest(Base):
+    """Durable identities for logical submissions, including aliases of active jobs."""
+    __tablename__ = "investigation_requests"
+    tenant_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    request_key: Mapped[str] = mapped_column(String(36), primary_key=True)
+    repository_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    job_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    payload_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, nullable=False)
+    __table_args__ = (
+        ForeignKeyConstraint(["job_id", "repository_id", "tenant_id"],
+                             ["investigation_jobs.id", "investigation_jobs.repository_id", "investigation_jobs.tenant_id"],
+                             name="fk_investigation_request_job_owner"),
+        CheckConstraint("length(request_key) = 36 AND length(payload_sha256) = 64", name="ck_investigation_request_identity"),
     )
 
 
@@ -505,6 +554,7 @@ class InvestigationEvidence(Base):
     chunk_fingerprint: Mapped[str] = mapped_column(String(64))
     query_rank: Mapped[int] = mapped_column(Integer)
     method: Mapped[str] = mapped_column(String(20), default="keyword")
+    retrieval_provenance: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     __table_args__ = (
         ForeignKeyConstraint(["job_id", "snapshot_id", "repository_id", "tenant_id"],
@@ -514,7 +564,9 @@ class InvestigationEvidence(Base):
             ["code_chunks.id", "code_chunks.repository_id", "code_chunks.tenant_id"], name="fk_evidence_chunk_owner"),
         UniqueConstraint("job_id", "chunk_id", name="uq_evidence_job_chunk"),
         UniqueConstraint("job_id", "rank", name="uq_evidence_job_rank"),
-        CheckConstraint("rank > 0 AND query_rank > 0 AND method = 'keyword'", name="ck_evidence_rank_method"),
+        CheckConstraint("rank > 0 AND query_rank > 0 AND method IN ('keyword', 'symbol', 'semantic', 'fused') "
+                        "AND (method = 'keyword' OR retrieval_provenance IS NOT NULL)",
+                        name="ck_evidence_rank_method"),
     )
 
 
@@ -534,7 +586,7 @@ class InvestigationEvidenceManifest(Base):
             ["investigation_jobs.id", "investigation_jobs.snapshot_id", "investigation_jobs.repository_id", "investigation_jobs.tenant_id"],
             name="fk_evidence_manifest_owner"),
         CheckConstraint("evidence_count BETWEEN 0 AND 30", name="ck_evidence_manifest_count"),
-        CheckConstraint("version = 'evidence-v1'", name="ck_evidence_manifest_version"),
+        CheckConstraint("version IN ('evidence-v1', 'evidence-v2')", name="ck_evidence_manifest_version"),
     )
 
 
@@ -547,6 +599,7 @@ class InvestigationReportJob(Base):
     tenant_id: Mapped[int] = mapped_column(Integer)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
     session_hash: Mapped[str] = mapped_column(ForeignKey("auth_sessions.id_hash"))
+    controlled_selection: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text('false'))
     status: Mapped[str] = mapped_column(String(20), default="queued")
     attempts: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
@@ -563,7 +616,7 @@ class InvestigationReportJob(Base):
         UniqueConstraint("investigation_id", name="uq_report_job_investigation"),
         UniqueConstraint("id", "repository_id", "tenant_id", name="uq_report_job_owner"),
         UniqueConstraint("id", "investigation_id", "snapshot_id", "repository_id", "tenant_id", name="uq_report_job_full_owner"),
-        CheckConstraint("status IN ('queued', 'running', 'completed', 'failed', 'cancelled') AND attempts >= 0", name="ck_report_job_status"),
+        CheckConstraint("status IN ('held', 'queued', 'running', 'completed', 'failed', 'cancelled') AND attempts >= 0", name="ck_report_job_status"),
     )
 
 
@@ -581,6 +634,26 @@ class InvestigationReportOutbox(Base):
             name="fk_report_outbox_owner"),
         CheckConstraint("status IN ('pending', 'processed') AND attempts >= 0", name="ck_report_outbox_status"),
         Index("ix_report_outbox_dispatch", "status", "next_dispatch_at"),
+    )
+
+
+class InvestigationControlledReportApproval(Base):
+    """Explicit test-only consent, bound to one authenticated report job."""
+    __tablename__ = "investigation_controlled_report_approvals"
+    job_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    repository_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    tenant_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)
+    session_hash: Mapped[str] = mapped_column(ForeignKey("auth_sessions.id_hash"), nullable=False)
+    identity: Mapped[dict] = mapped_column(JSON, nullable=False)
+    request_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    __table_args__ = (
+        ForeignKeyConstraint(["job_id", "repository_id", "tenant_id"],
+            ["investigation_report_jobs.id", "investigation_report_jobs.repository_id", "investigation_report_jobs.tenant_id"],
+            name="fk_controlled_report_job_owner"),
+        CheckConstraint("length(request_sha256) = 64", name="ck_controlled_report_request_sha256"),
     )
 
 
@@ -660,6 +733,7 @@ class InvestigationReport(Base):
     output_tokens: Mapped[int | None] = mapped_column(Integer)
     cost_microusd: Mapped[int | None] = mapped_column(Integer)
     input_truncated: Mapped[bool] = mapped_column(Boolean)
+    context_metadata: Mapped[dict | None] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     __table_args__ = (
         ForeignKeyConstraint(["report_job_id", "investigation_id", "snapshot_id", "repository_id", "tenant_id"],
@@ -667,7 +741,9 @@ class InvestigationReport(Base):
             name="fk_report_job_full_owner"),
         UniqueConstraint("investigation_id", name="uq_report_investigation"),
         UniqueConstraint("report_job_id", name="uq_report_job"),
-        CheckConstraint("provider = 'mock' AND model = 'deterministic-v1'", name="ck_report_mock_provider"),
+        CheckConstraint("(provider = 'mock' AND model = 'deterministic-v1') OR "
+                        "(provider = 'ollama' AND model = 'qwen2.5-coder:7b')",
+                        name="ck_report_mock_provider"),
         CheckConstraint("(input_tokens IS NULL OR input_tokens >= 0) AND (output_tokens IS NULL OR output_tokens >= 0) AND (cost_microusd IS NULL OR cost_microusd >= 0)", name="ck_report_usage"),
     )
 

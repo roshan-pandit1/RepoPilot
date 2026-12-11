@@ -1,0 +1,23 @@
+FROM python:3.12-slim
+
+# Test fixtures verify Git objects and require the git executable. This image is
+# separate from the production API image and uses the same locked dependencies.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/*
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 UV_PROJECT_ENVIRONMENT=/opt/venv
+RUN pip install --no-cache-dir uv==0.13.6
+WORKDIR /build
+COPY pyproject.toml uv.lock ./
+RUN uv sync --locked --no-install-project
+# One non-inference signature test imports NumPy, an optional locked dependency.
+# Install only that package, with hashes from uv.lock; no model is installed.
+RUN python -c 'import tomllib; p=next(x for x in tomllib.load(open("uv.lock", "rb"))["package"] if x["name"] == "numpy"); print("numpy=="+p["version"]+" "+" ".join("--hash="+w["hash"] for w in p["wheels"]))' > /tmp/numpy.lock \
+    && uv pip install --python /opt/venv/bin/python --require-hashes -r /tmp/numpy.lock \
+    && rm /tmp/numpy.lock
+# macOS-specific parser tests mock the launch boundary but stage files here.
+RUN mkdir -p /private/tmp && chmod 1777 /private/tmp
+ENV PATH="/opt/venv/bin:$PATH"
+RUN useradd --create-home app
+USER app
+WORKDIR /workspace/repo/apps/api

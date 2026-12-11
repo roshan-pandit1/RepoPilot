@@ -1,0 +1,28 @@
+{
+  "application_ingestion": "NOT PERFORMED",
+  "commit_git_object_sha1": "e14828d146dcc8debd0509628d1d74abed04b9ac",
+  "files": [
+    {
+      "bytes": 57,
+      "defect_line": 2,
+      "encoding": "utf-8",
+      "expected_end_line": 2,
+      "expected_start_line": 1,
+      "expected_symbol": "calculate_total",
+      "git_blob_sha1": "2e6225e8fc5f32b4cece94b21ac334e97579490d",
+      "path": "src/ledger.py",
+      "sha256": "4756f800203b8c199cde283db72004a043f685a718c29a783f51dd8f5663a1d9"
+    }
+  ],
+  "ground_truth_provenance": "developer-authored synthetic expectation; not independently adjudicated",
+  "issue": {
+    "body": "calculate_total returns an incorrect total because it excludes the last price.",
+    "number": 1,
+    "title": "calculate_total omits the last price"
+  },
+  "origin": "original synthetic fixture; no GitHub repository or application provenance asserted",
+  "repository": "fixture-user/fixture-repository",
+  "root_tree_git_object_sha1": "cf4968271adf292a4d5b83c1f8e5f8308170f3f5",
+  "src_tree_git_object_sha1": "bbb25b2cafe7b615b47cd71cbacff96e3f0d7851",
+  "version": "phase1e-synthetic-v1"
+}

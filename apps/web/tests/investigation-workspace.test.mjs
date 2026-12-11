@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { webcrypto } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,7 +16,11 @@ function load(file, dependencies = {}) {
   const code = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS,
     target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX } }).outputText;
   const mod = { exports: {} };
+  const stored = new Map();
+  const sessionStorage = { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value),
+    removeItem: key => stored.delete(key), clear: () => stored.clear() };
   const context = vm.createContext({ module: mod, exports: mod.exports, URL, AbortController, setTimeout, clearTimeout,
+    crypto: webcrypto, sessionStorage,
     require: name => name === "react" ? React : name === "react/jsx-runtime" ? jsxRuntime :
       name in dependencies ? dependencies[name] : (() => { throw new Error(name); })() });
   new vm.Script(code, { filename: file }).runInContext(context);
@@ -63,6 +68,26 @@ const report = { report_job_id: reportJob, status: "completed", attempts: 1, err
       support_status: "speculative", uncertainty: "high" }], missing_evidence: ["More data needed."],
     next_steps: ["Reproduce the issue."], warnings: ["Mock only"], input_truncated: false, snapshot_partial: false,
     created_at: "2026-01-01T00:00:00Z" } };
+
+test("held report remains visible as awaiting approval", async () => {
+  const held = { report_job_id: reportJob, status: "held", attempts: 0, error_code: null, report: null };
+  const api = backend({ reportValue: held });
+  const timer = new FakeClock();
+  const c = new InvestigationController(repository, api.fetch, timer);
+  await c.loadIssue("5"); await c.openJob(jobId);
+  assert.equal(c.state.report.status, "held");
+  assert.match(render(views.InvestigationReport, { envelope: c.state.report, repository }), /awaiting approval/);
+  for (const [state, label] of [["expired", "approval expired"], ["unavailable", "approval unavailable"]]) {
+    const html = render(views.InvestigationReport, { envelope: { ...held, approval_state: state }, repository });
+    assert.match(html, new RegExp(label));
+    assert.match(html, /This report cannot be released/);
+    assert.doesNotMatch(html, /awaiting approval/);
+  }
+  const cancelled = render(views.InvestigationReport, { envelope: { ...held, status: "cancelled", error_code: "approval_expired" }, repository });
+  assert.match(cancelled, /approval expired/i);
+  assert.match(cancelled, /new investigation/);
+  c.dispose();
+});
 
 class FakeClock {
   tasks = new Map(); nextId = 1;
@@ -129,6 +154,8 @@ test("history validation rejects unexpected data and accepts a bounded page", ()
     created_at: "2026-01-01", updated_at: "2026-01-02", attempts: 1, evidence_count: 1,
     report_status: null, operation: "code_evidence" };
   assert.equal(views.parseHistory({ items: [item], next_offset: null }).items[0].issue_title, "<script>");
+  assert.equal(views.parseHistory({ items: [{ ...item, report_status: "held" }], next_offset: null }).items[0].report_status, "held");
+  assert.throws(() => views.parseHistory({ items: [{ ...item, status: "held" }], next_offset: null }));
   assert.throws(() => views.parseHistory({ items: [{ ...item, job_id: "../bad" }], next_offset: null }));
   assert.throws(() => views.parseHistory({ items: [item], next_offset: 10001 }));
 });
@@ -175,7 +202,7 @@ test("submission is explicit, single-flight and polls only until terminal status
   const api = backend({ statuses: ["queued", "running", "completed"] }); const timer = new FakeClock();
   let release; let posts = 0;
   const fetch = async (url, options) => {
-    if (options.method === "POST") { posts++; assert.equal(options.headers, undefined);
+    if (options.method === "POST") { posts++; assert.match(options.headers["Idempotency-Key"], /^[0-9a-f-]{36}$/);
       await new Promise(resolve => { release = resolve; }); }
     return api.fetch(url, options);
   };
@@ -194,7 +221,7 @@ test("browser submission does not read or attach authentication cookies", async 
   const api = backend(); const c = new InvestigationController(repository, api.fetch, new FakeClock());
   await c.loadIssue("5"); await c.submit();
   const post = api.calls.find(call => call.method === "POST");
-  assert.ok(post); assert.equal(post.headers, undefined);
+  assert.ok(post); assert.deepEqual(Object.keys(post.headers), ["Idempotency-Key"]);
   c.dispose();
 });
 
@@ -231,6 +258,135 @@ test("repeated report clicks make one request while the first is pending", async
   await c.loadIssue("5"); await c.openJob(jobId);
   const first = c.generateReport(); await Promise.resolve(); await c.generateReport();
   assert.equal(posts, 1); release(); await first; c.dispose();
+});
+
+test("a controlled Ollama report submission accepts the selected provider", async () => {
+  const api = backend({ reportValue: null }); let submitted = false;
+  const fetch = async (url, options) => {
+    if (url.endsWith("/report") && options.method === "POST") {
+      submitted = true;
+      return Response.json({ report_job_id: reportJob, status: "queued", provider: "ollama" }, { status: 202 });
+    }
+    if (url.endsWith("/report") && submitted)
+      return Response.json({ report_job_id: reportJob, status: "running", attempts: 1, error_code: null, report: null });
+    return api.fetch(url, options);
+  };
+  const c = new InvestigationController(repository, fetch, new FakeClock());
+  await c.loadIssue("5"); await c.openJob(jobId); await c.generateReport();
+  assert.equal(submitted, true); assert.equal(c.state.report.status, "running");
+  assert.equal(c.state.error, ""); c.dispose();
+});
+
+test("controlled preview requires an explicit confirmation bound to its job and digest", async () => {
+  const api = backend({ reportValue: null });
+  const calls = []; let accepted = false;
+  const fetch = async (url, options) => {
+    if (url.endsWith("/report") && options.method === "POST") {
+      const body = JSON.parse(options.body); calls.push(body);
+      if (body.action === "preview") return Response.json({ provider: "controlled", case_id: body.case_id,
+        request_sha256: "a".repeat(64), message: "Controlled synthetic test response; no model inference will occur." }, { status: 202 });
+      accepted = true;
+      return Response.json({ report_job_id: reportJob, status: "queued", provider: "controlled" }, { status: 202 });
+    }
+    if (url.endsWith("/report") && accepted)
+      return Response.json({ report_job_id: reportJob, status: "running", attempts: 1, error_code: null, report: null });
+    return api.fetch(url, options);
+  };
+  const c = new InvestigationController(repository, fetch, new FakeClock());
+  await c.loadIssue("5"); await c.openJob(jobId);
+  await c.confirmControlled(); assert.equal(calls.length, 0);
+  await c.previewControlled("exact_function");
+  assert.equal(c.state.controlledPreview.requestSha256, "a".repeat(64));
+  assert.deepEqual(calls[0], { action: "preview", case_id: "exact_function" });
+  await c.confirmControlled();
+  assert.deepEqual(calls[1], { action: "confirm", case_id: "exact_function", request_sha256: "a".repeat(64) });
+  assert.equal(c.state.report.status, "running");
+  assert.equal(c.state.controlledPreview, null); c.dispose();
+});
+
+test("controlled preview rejects malformed response and does not issue confirmation", async () => {
+  const api = backend({ reportValue: null }); let posts = 0;
+  const fetch = async (url, options) => {
+    if (url.endsWith("/report") && options.method === "POST") {
+      posts++;
+      return Response.json({ provider: "controlled", case_id: "exact_function", request_sha256: "bad",
+        message: "Controlled synthetic test response; no model inference will occur." }, { status: 202 });
+    }
+    return api.fetch(url, options);
+  };
+  const c = new InvestigationController(repository, fetch, new FakeClock());
+  await c.loadIssue("5"); await c.openJob(jobId); await c.previewControlled("exact_function");
+  assert.equal(c.state.controlledPreview, null);
+  assert.equal(c.state.error, "Invalid controlled report preview.");
+  await c.confirmControlled(); assert.equal(posts, 1); c.dispose();
+});
+
+test("held controlled report requires separately approved release and supports reopening review", async () => {
+  const api = backend({ reportValue: null });
+  const calls = []; let status = "missing";
+  const fetch = async (url, options) => {
+    if (url.endsWith("/report") && options.method === "POST") {
+      const body = JSON.parse(options.body); calls.push(body);
+      if (body.action === "prepare_operator") {
+        status = "held";
+        return Response.json({ provider: "controlled", status, report_job_id: reportJob,
+          request_sha256: "a".repeat(64), approval_key: "b".repeat(64), request_bytes: 1024 }, { status: 202 });
+      }
+      assert.equal(body.action, "release_operator"); status = "queued";
+      return Response.json({ provider: "controlled", status, report_job_id: reportJob }, { status: 202 });
+    }
+    if (url.endsWith("/report") && status !== "missing") return Response.json({ report_job_id: reportJob, status,
+      approval_state: status === "held" ? "pending" : null, attempts: 0, error_code: null, report: null });
+    return api.fetch(url, options);
+  };
+  const c = new InvestigationController(repository, fetch, new FakeClock());
+  await c.loadIssue("5"); await c.openJob(jobId);
+  await c.releaseControlledOperator(); assert.equal(calls.length, 0);
+  await c.prepareControlledOperator("exact_function");
+  assert.equal(c.state.report.status, "held");
+  assert.equal(c.state.controlledOperator.requestSha256, "a".repeat(64));
+  assert.equal(c.state.controlledOperator.approvalKey, "b".repeat(64));
+  assert.deepEqual(calls[0], { action: "prepare_operator", case_id: "exact_function" });
+  c.clearControlledOperator(); await c.prepareControlledOperator("exact_function");
+  await c.releaseControlledOperator();
+  assert.deepEqual(calls[2], { action: "release_operator", case_id: "exact_function", request_sha256: "a".repeat(64) });
+  assert.equal(c.state.report.status, "queued"); assert.equal(c.state.controlledOperator, null); c.dispose();
+});
+
+test("unapproved held release shows an error and never fabricates approval", async () => {
+  const api = backend({ reportValue: null }); let held = false;
+  const fetch = async (url, options) => {
+    if (url.endsWith("/report") && options.method === "POST") {
+      const body = JSON.parse(options.body);
+      if (body.action === "prepare_operator") { held = true; return Response.json({ provider: "controlled", status: "held",
+        report_job_id: reportJob, request_sha256: "a".repeat(64), approval_key: "b".repeat(64), request_bytes: 1024 }); }
+      return Response.json({}, { status: 409 });
+    }
+    if (url.endsWith("/report") && held) return Response.json({ report_job_id: reportJob, status: "held",
+      approval_state: "pending", attempts: 0, error_code: null, report: null });
+    return api.fetch(url, options);
+  };
+  const c = new InvestigationController(repository, fetch, new FakeClock());
+  await c.loadIssue("5"); await c.openJob(jobId); await c.prepareControlledOperator("exact_function");
+  await c.releaseControlledOperator();
+  assert.match(c.state.error, /Approval is not available/); assert.equal(c.state.report, null); c.dispose();
+});
+
+test("expired held request abandonment preserves explicit new-investigation requirement", async () => {
+  const expired = { report_job_id: reportJob, status: "held", approval_state: "expired", attempts: 0, error_code: null, report: null };
+  const api = backend({ reportValue: expired }); let cancelled = false; let body;
+  const fetch = async (url, options) => {
+    if (url.endsWith("/report") && options.method === "POST") {
+      body = JSON.parse(options.body); cancelled = true;
+      return Response.json({ report_job_id: reportJob, status: "cancelled", provider: "controlled" });
+    }
+    if (url.endsWith("/report") && cancelled) return Response.json({ ...expired, status: "cancelled", approval_state: null });
+    return api.fetch(url, options);
+  };
+  const c = new InvestigationController(repository, fetch, new FakeClock());
+  await c.loadIssue("5"); await c.openJob(jobId); await c.abandonExpiredControlledOperator("exact_function");
+  assert.deepEqual(body, { action: "abandon_expired_operator", case_id: "exact_function" });
+  assert.equal(c.state.report.status, "cancelled"); assert.match(c.state.notice, /new investigation/); c.dispose();
 });
 
 test("revoked access and expired sessions clear cached content", async () => {
@@ -318,6 +474,49 @@ test("foreign report citations and mismatched issue or snapshot fail closed", as
   const wrong = backend(); const fetch = async (url, opts) => url.endsWith(jobId) ? Response.json({ ...job, issue_number: 6 }) : wrong.fetch(url, opts);
   const other = new InvestigationController(repository, fetch, new FakeClock());
   await other.loadIssue("5"); await other.openJob(jobId); assert.match(other.state.error, /Invalid investigation status/); other.dispose();
+});
+
+test("local reports require bounded context metadata and display omissions", async () => {
+  const local = structuredClone(report);
+  local.report.provider = "ollama";
+  local.report.model = "qwen2.5-coder:7b";
+  local.report.context_metadata = { version: "ollama-report-context-v1", input_token_estimate: 1200,
+    input_token_budget: 4096, output_token_reserve: 1024, omitted_evidence_ids: [chunk] };
+  const api = backend({ reportValue: local });
+  const c = new InvestigationController(repository, api.fetch, new FakeClock());
+  await c.loadIssue("5"); await c.openJob(jobId);
+  assert.equal(c.state.report.report.provider, "ollama");
+  const html = render(views.InvestigationReport, { envelope: c.state.report, repository });
+  assert.match(html, /LOCAL MODEL REPORT/);
+  assert.match(html, /did not include 1 evidence range/);
+  c.dispose();
+
+  const legacy = structuredClone(local);
+  legacy.report.context_metadata.execution_mode = null;
+  const legacyController = new InvestigationController(repository, backend({ reportValue: legacy }).fetch, new FakeClock());
+  await legacyController.loadIssue("5"); await legacyController.openJob(jobId);
+  assert.equal(legacyController.state.report.report.provider, "ollama"); legacyController.dispose();
+
+  const controlled = structuredClone(local);
+  controlled.report.context_metadata.execution_mode = "controlled";
+  controlled.report.disclaimer = "Controlled synthetic test response; no model inference was performed.";
+  const controlledController = new InvestigationController(repository, backend({ reportValue: controlled }).fetch, new FakeClock());
+  await controlledController.loadIssue("5"); await controlledController.openJob(jobId);
+  const controlledHtml = render(views.InvestigationReport, { envelope: controlledController.state.report, repository });
+  assert.match(controlledHtml, /CONTROLLED TEST RESPONSE — NO MODEL INFERENCE/);
+  assert.match(controlledHtml, /no model inference was performed/);
+  controlledController.dispose();
+
+  for (const metadata of [null, { ...local.report.context_metadata, execution_mode: "actual" },
+    { ...local.report.context_metadata, omitted_evidence_ids: [chunk, chunk] },
+    { ...local.report.context_metadata, input_token_estimate: 4097 }]) {
+    const invalid = { ...local, report: { ...local.report, context_metadata: metadata } };
+    const other = new InvestigationController(repository, backend({ reportValue: invalid }).fetch, new FakeClock());
+    await other.loadIssue("5"); await other.openJob(jobId);
+    assert.equal(other.state.report, null);
+    assert.match(other.state.error, /Invalid report context metadata/);
+    other.dispose();
+  }
 });
 
 test("invalid evidence citations and malformed reports fail closed", async () => {
@@ -530,4 +729,22 @@ test("history rejects forged upstream URLs", () => {
     updated_at: "2026-01-01T00:00:00Z", attempts: 1, evidence_count: 1, report_status: null, operation: "code_evidence" };
   assert.equal(views.parseHistory({ items: [{ ...base, issue_origin: origin }], next_offset: null }).items.length, 1);
   assert.throws(() => views.parseHistory({ items: [{ ...base, issue_origin: { ...origin, url: "https://evil.test/issue" } }], next_offset: null }));
+});
+
+
+test("lost response reuses saved request identity after controller recreation; success clears it", async () => {
+  const api = backend(); const seen = []; let lost = true;
+  const fetch = async (url, options) => {
+    if (options.method === "POST") {
+      seen.push(options.headers["Idempotency-Key"]);
+      if (lost) { lost = false; throw new TypeError("simulated lost response"); }
+    }
+    return api.fetch(url, options);
+  };
+  let c = new InvestigationController(repository, fetch, new FakeClock());
+  await c.loadIssue("5"); await c.submit(); assert.match(c.state.error, /retry to resume the same request/); c.dispose();
+  c = new InvestigationController(repository, fetch, new FakeClock());
+  await c.loadIssue("5"); await c.submit(); assert.equal(seen[0], seen[1]); c.dispose();
+  c = new InvestigationController(repository, fetch, new FakeClock());
+  await c.loadIssue("5"); await c.submit(); assert.notEqual(seen[1], seen[2]); c.dispose();
 });

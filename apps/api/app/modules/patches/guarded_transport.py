@@ -83,6 +83,102 @@ class GuardedPilotTransport(httpx.AsyncBaseTransport):
                 or not 1 <= options["num_ctx"] <= 8192 or type(options.get("num_predict")) is not int
                 or not 1 <= options["num_predict"] <= 2048):
             raise LedgerError("invalid_transport_configuration")
+        if identity.get("version") in {"pilot-report-inference-identity-v1", "pilot-report-operator-identity-v2"}:
+            self._validate_report_request(payload, identity)
+        # Operator-bound report identities are preparation-only in this phase.
+        # They cannot be sent to a daemon, regardless of application settings.
+        if (identity.get("version") == "pilot-report-operator-identity-v2"
+                and type(inner) is not httpx.MockTransport):
+            raise LedgerError("real_report_transport_not_enabled")
+
+    @property
+    def approved_identity(self) -> dict:
+        """Return the non-secret scope bound into this transport as a defensive copy."""
+        return json.loads(self._identity_bytes)
+
+    @staticmethod
+    def _validate_report_request(payload: dict, identity: dict) -> None:
+        """Bind report scope metadata to the exact prompt before approval is prepared."""
+        try:
+            # Import lazily: the provider imports this transport, but the module is
+            # fully loaded by the time a report transport is constructed.
+            from app.modules.investigation.ollama_report_provider import SYSTEM_INSTRUCTION
+
+            messages = payload["messages"]
+            if (set(payload) != {"model", "messages", "format", "stream", "truncate", "shift", "keep_alive", "options"}
+                    or payload["format"] != {"type": "object"} or payload["keep_alive"] != 0
+                    or len(messages) != 2 or messages[0] != {"role": "system", "content": SYSTEM_INSTRUCTION}
+                    or not isinstance(messages[1], dict) or set(messages[1]) != {"role", "content"}
+                    or messages[1].get("role") != "user" or not isinstance(messages[1].get("content"), str)):
+                raise ValueError
+            data = _json(messages[1]["content"].encode("utf-8"))
+            expected_keys = {"investigation_id", "repository_id", "issue_id", "issue_number", "title", "body",
+                "labels", "comments", "snapshot_id", "commit_sha", "evidence", "truncated", "repository_name",
+                "content_is_untrusted", "issue_state", "issue_created_at", "issue_updated_at", "issue_retrieved_at",
+                "omitted_evidence_ids", "input_token_estimate", "input_token_budget", "output_token_reserve"}
+            if (set(data) != expected_keys or data["content_is_untrusted"] is not True
+                    or data["issue_state"] != "unknown" or data["issue_created_at"] is not None
+                    or data["issue_updated_at"] is not None or data["issue_retrieved_at"] is not None
+                    or type(data["truncated"]) is not bool
+                    or type(data["input_token_estimate"]) is not int
+                    or not 0 <= data["input_token_estimate"] <= 4096
+                    or data["input_token_budget"] != 4096 or data["output_token_reserve"] != 1024):
+                raise ValueError
+            expected = {
+                "investigation_id": identity["investigation_id"],
+                "repository_id": str(identity["target_repository_id"]),
+                "repository_name": identity["target_repository_name"],
+                "issue_id": str(identity["issue_id"]), "issue_number": identity["issue_number"],
+                "snapshot_id": identity["snapshot_id"], "commit_sha": identity["commit_sha"],
+            }
+            if any(data.get(key) != value for key, value in expected.items()):
+                raise ValueError
+            title, body = {"exact_function": ("process_sync fails", "The named function is involved."),
+                           "ambiguous": ("Repository access is unavailable", "Several modules may be involved."),
+                           "no_evidence": ("No indexed source found", "")}[identity["case_id"]]
+            if (data.get("title") != title or data.get("body") != body
+                    or sha256(body.encode("utf-8")).hexdigest() != identity["issue_body_sha256"]
+                    or data.get("labels") != [] or data.get("comments") != []
+                    or data.get("omitted_evidence_ids") != []):
+                raise ValueError
+            evidence = data.get("evidence")
+            if not isinstance(evidence, list) or len(evidence) != len(identity["evidence"]):
+                raise ValueError
+            allowed_sources = {item["path"]: item for item in identity["sources"]}
+            for item in evidence:
+                if (not isinstance(item, dict)
+                        or set(item) != {"chunk_id", "snapshot_id", "commit_sha", "path", "symbol",
+                                         "start_line", "end_line", "citation", "excerpt", "excerpt_truncated"}
+                        or item.get("excerpt_truncated") is not False):
+                    raise ValueError
+                source = allowed_sources.get(item.get("path"))
+                excerpt = item.get("excerpt")
+                path = item.get("path")
+                symbol = {"src/tasks.py": "process_sync", "src/other.py": "other"}.get(path)
+                citation = (f'https://github.com/{identity["target_repository_name"]}/blob/'
+                            f'{identity["commit_sha"]}/{path}#L{item.get("start_line")}-L{item.get("end_line")}')
+                if (source is None or not isinstance(excerpt, str)
+                        or item.get("symbol") != symbol or item.get("citation") != citation
+                        or item.get("snapshot_id") != identity["snapshot_id"]
+                        or item.get("commit_sha") != identity["commit_sha"]
+                        or len(excerpt.encode("utf-8")) != source["byte_length"]
+                        or sha256(excerpt.encode("utf-8")).hexdigest() != source["sha256"]):
+                    raise ValueError
+            normalized = [{"id": item["chunk_id"], "path": item["path"],
+                           "start_line": item["start_line"], "end_line": item["end_line"]}
+                          for item in evidence]
+            approved = [{key: item[key] for key in ("id", "path", "start_line", "end_line")}
+                        for item in identity["evidence"]]
+            if normalized != approved:
+                raise ValueError
+            options = payload["options"]
+            if (set(options) != {"num_ctx", "num_predict", "temperature", "seed"}
+                    or options.get("num_ctx") != 8192 or options.get("num_predict") != 1024
+                    or options.get("temperature") != 0 or options.get("seed") != 0
+                    or payload.get("truncate") is not False or payload.get("shift") is not False):
+                raise ValueError
+        except (KeyError, TypeError, ValueError, IndexError):
+            raise LedgerError("invalid_report_approval_scope") from None
 
     async def _metadata(self, request: httpx.Request) -> httpx.Response:
         # A failed or interrupted recheck must not retain earlier evidence.

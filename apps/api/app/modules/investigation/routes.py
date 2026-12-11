@@ -1,5 +1,7 @@
 """Authenticated, read-only mock-investigation orchestration endpoints."""
 from uuid import UUID, uuid4
+from hashlib import sha256
+import json
 from urllib.parse import quote, unquote, urlsplit
 import re
 
@@ -15,7 +17,7 @@ from sqlalchemy.orm import Session
 
 from app.domain.models import (CodeSnapshot, Installation, Issue,
                                InvestigationEvidence, InvestigationIssueOrigin, InvestigationJob, InvestigationOutbox,
-                               InvestigationReportJob, Repository)
+                               InvestigationReportJob, InvestigationRequest, Repository, User)
 from app.core.config import get_settings
 from app.infra.database import get_db
 from app.modules.auth.session import Principal, principal, require_csrf, utc
@@ -60,7 +62,7 @@ class HistoryItem(BaseModel):
     updated_at: datetime
     attempts: int
     evidence_count: int
-    report_status: Literal['queued', 'running', 'completed', 'failed', 'cancelled'] | None
+    report_status: Literal['held', 'queued', 'running', 'completed', 'failed', 'cancelled'] | None
     operation: Literal['code_evidence', 'mock_orchestration']
     issue_origin: dict | None = None
 
@@ -175,12 +177,43 @@ def source_excerpt(source: str, identity: Principal, request: Request) -> tuple[
     return source[:SNIPPET_CHARS], len(source) > SNIPPET_CHARS
 
 
+def _request_identity(request: Request) -> str | None:
+    values = request.headers.getlist("Idempotency-Key")
+    if not values:
+        return None  # Legacy clients retain the existing active-job-only behavior.
+    try:
+        if len(values) != 1 or len(values[0]) != 36:
+            raise ValueError("invalid request identity")
+        value = values[0]
+        key = UUID(value)
+        if str(key) != value or key.version != 4:
+            raise ValueError("invalid request identity")
+    except (ValueError, AttributeError):
+        raise HTTPException(422, "Invalid investigation request identity") from None
+    return value
+
+
+def _request_payload_hash(repository_id: int, issue_number: int, issue_id: str) -> str:
+    payload = {"version": "investigation-request-v1", "operation": "code_evidence",
+               "repository_id": repository_id, "issue_number": issue_number, "issue_id": issue_id}
+    return sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
+
+
+def _upstream_request_payload_hash(repository_id: int, issue_number: int, payload: UpstreamPartialRequest) -> str:
+    source = payload.model_dump(mode="json")
+    source["files"] = sorted(source["files"], key=lambda item: item["path"])
+    canonical = {"version": "upstream-investigation-request-v1", "operation": "code_evidence",
+                 "repository_id": repository_id, "issue_number": issue_number, "source": source}
+    return sha256(json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest()
+
+
 @router.post("/{repository_id}/issues/{issue_number}/investigations", status_code=202)
 def submit(request: Request, repository_id: int = Path(gt=0, lt=2**63),
            issue_number: int = Path(gt=0, lt=2**31), identity: Principal = Depends(principal),
            db: Session = Depends(get_db), github: GitHubClient = Depends(get_github_client)):
     # Reject bad CSRF before network access; release the session lock before fetching.
     require_csrf(request, identity, db)
+    request_key = _request_identity(request)
     db.rollback()
     # Recheck CSRF and local authorization before committing the job.
     context = issue_context(repository_id, issue_number, identity, db, github)
@@ -201,6 +234,21 @@ def submit(request: Request, repository_id: int = Path(gt=0, lt=2**63),
             or not repo.enabled or repo.tenant_id != identity.tenant_id or repo.installation_id != installation_id
             or context["url"] != expected_url):
         raise HTTPException(404, "Repository not found")
+    payload_hash = _request_payload_hash(repository_id, issue_number, context["issue_id"])
+    if request_key is not None:
+        # Serialize this user's keyed submissions across API processes and repositories.
+        # The database primary key remains the durable backstop for duplicate delivery.
+        db.scalar(select(User.id).where(User.id == identity.user_id).with_for_update())
+        previous = db.get(InvestigationRequest, (identity.tenant_id, identity.user_id, request_key))
+        if previous:
+            if previous.payload_sha256 != payload_hash:
+                raise HTTPException(409, "Investigation request identity conflicts with a different request")
+            existing = db.scalar(select(InvestigationJob).where(InvestigationJob.id == previous.job_id,
+                InvestigationJob.repository_id == repository_id, InvestigationJob.tenant_id == identity.tenant_id,
+                InvestigationJob.user_id == identity.user_id))
+            if not existing:
+                raise HTTPException(404, "Investigation not found")
+            return {"job_id": existing.id, "status": existing.status}
     active = db.scalar(select(InvestigationJob).where(InvestigationJob.tenant_id == identity.tenant_id,
         InvestigationJob.user_id == identity.user_id, InvestigationJob.repository_id == repository_id,
         InvestigationJob.issue_origin_repository_id.is_(None), InvestigationJob.issue_number == issue_number,
@@ -208,6 +256,9 @@ def submit(request: Request, repository_id: int = Path(gt=0, lt=2**63),
     if active and active.operation != "code_evidence":
         raise HTTPException(409, "Existing mock job is still active")
     if active:
+        if request_key is not None:
+            db.add(InvestigationRequest(tenant_id=identity.tenant_id, user_id=identity.user_id,
+                request_key=request_key, repository_id=repository_id, job_id=active.id, payload_sha256=payload_hash))
         result = {"job_id": active.id, "status": active.status}
         db.commit()
         return result
@@ -232,6 +283,9 @@ def submit(request: Request, repository_id: int = Path(gt=0, lt=2**63),
     db.add(job)
     db.flush()
     db.add(InvestigationOutbox(job_id=job.id, tenant_id=identity.tenant_id, repository_id=repository_id))
+    if request_key is not None:
+        db.add(InvestigationRequest(tenant_id=identity.tenant_id, user_id=identity.user_id,
+            request_key=request_key, repository_id=repository_id, job_id=job.id, payload_sha256=payload_hash))
     db.commit()
     return {"job_id": job.id, "status": job.status}
 
@@ -258,6 +312,7 @@ def submit_upstream_partial(payload: UpstreamPartialRequest, request: Request,
     from app.modules.investigation.report_routes import lock_report_read_access
 
     require_csrf(request, identity, db)
+    request_key = _request_identity(request)
     db.rollback()
     target_name = authorize(repository_id, identity, db, github)
     db.rollback()
@@ -300,6 +355,19 @@ def submit_upstream_partial(payload: UpstreamPartialRequest, request: Request,
         Repository.tenant_id == identity.tenant_id).with_for_update())
     if not repo or not repo.enabled or repo.full_name != target_name:
         raise HTTPException(404, "Repository not found")
+    payload_hash = _upstream_request_payload_hash(repository_id, issue_number, payload)
+    if request_key is not None:
+        db.scalar(select(User.id).where(User.id == identity.user_id).with_for_update())
+        previous = db.get(InvestigationRequest, (identity.tenant_id, identity.user_id, request_key))
+        if previous:
+            if previous.payload_sha256 != payload_hash:
+                raise HTTPException(409, "Investigation request identity conflicts with a different request")
+            existing = db.scalar(select(InvestigationJob).where(InvestigationJob.id == previous.job_id,
+                InvestigationJob.repository_id == repository_id, InvestigationJob.tenant_id == identity.tenant_id,
+                InvestigationJob.user_id == identity.user_id))
+            if not existing:
+                raise HTTPException(404, "Investigation not found")
+            return {"job_id": existing.id, "status": existing.status}
     active = db.scalar(select(InvestigationJob).where(InvestigationJob.tenant_id == identity.tenant_id,
         InvestigationJob.user_id == identity.user_id, InvestigationJob.repository_id == repository_id,
         InvestigationJob.issue_origin_repository_id == upstream.origin_repository_id,
@@ -315,6 +383,9 @@ def submit_upstream_partial(payload: UpstreamPartialRequest, request: Request,
                 or not old_snapshot or active.snapshot_commit_sha != payload.commit_sha
                 or old_snapshot.inventory_manifest_sha256 != digest or old_snapshot.inventory_manifest != manifest):
             raise HTTPException(409, "An investigation with a different identity is already active")
+        if request_key is not None:
+            db.add(InvestigationRequest(tenant_id=identity.tenant_id, user_id=identity.user_id,
+                request_key=request_key, repository_id=repository_id, job_id=active.id, payload_sha256=payload_hash))
         db.commit()
         return {"job_id": active.id, "status": active.status}
     snapshot = persist_partial_snapshot(db, repo, plan, collection)
@@ -338,6 +409,9 @@ def submit_upstream_partial(payload: UpstreamPartialRequest, request: Request,
         issue_updated_at=upstream.issue_updated_at, verified_at=upstream.verified_at,
         relationship=upstream.relationship))
     db.add(InvestigationOutbox(job_id=job.id, tenant_id=identity.tenant_id, repository_id=repository_id))
+    if request_key is not None:
+        db.add(InvestigationRequest(tenant_id=identity.tenant_id, user_id=identity.user_id,
+            request_key=request_key, repository_id=repository_id, job_id=job.id, payload_sha256=payload_hash))
     db.commit()
     return {"job_id": job.id, "status": job.status}
 
@@ -476,6 +550,9 @@ def evidence(request: Request, repository_id: int = Path(gt=0, lt=2**63), job_id
                   "end_line": chunk.end_line, "commit_sha": snapshot.commit_sha,
                   "url": github_citation(name, snapshot.commit_sha, file.path, chunk.start_line, chunk.end_line)}
                  for item, chunk, file in rows]
+        for result, (item, _, _) in zip(items, rows, strict=True):
+            if item.retrieval_provenance is not None:
+                result['retrieval_provenance'] = item.retrieval_provenance
         if include_snippets:
             for result, (_, chunk, _) in zip(items, rows, strict=True):
                 snippet, truncated = source_excerpt(chunk.source_text, identity, request)

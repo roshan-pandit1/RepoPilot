@@ -60,7 +60,7 @@ function CodeSearchEmpty({ unauthenticated, unavailable }: { unauthenticated: bo
   </section>;
 }
 
-export function Dashboard({ demo }: { demo: boolean }) {
+export function Dashboard({ demo, controlledReports = false }: { demo: boolean; controlledReports?: boolean }) {
   const [repositories, setRepositories] = useState<Repository[]>([]);
   const [selected, setSelected] = useState("");
   const [page, setPage] = useState<IssuePage | null>(null);
@@ -129,7 +129,7 @@ export function Dashboard({ demo }: { demo: boolean }) {
         <footer className="inbox-panel-footer"><div id="how-it-works" className="pipeline" role="group" aria-label="Signed delivery, durable queue, issue record"><span><Icon name="shield" /> Signed delivery</span><i aria-hidden="true" /><span><Icon name="queue" /> Durable queue</span><i aria-hidden="true" /><span><Icon name="inbox" /> Issue record</span></div><nav className="pagination" aria-label="Issue pages"><button disabled={offset === 0} onClick={() => { setOffset(v => Math.max(0, v - 100)); setLoading(true); }}>Previous</button><span>Page {offset / 100 + 1}</span><button disabled={page?.items.length !== 100} onClick={() => { setOffset(v => v + 100); setLoading(true); }}>Next</button></nav></footer>
       </section>
       {!demo && current && <PRReviews key={`pr:${current.id}`} repositoryId={current.id} repositoryName={current.full_name} />}
-      {!demo && current && <InvestigationWorkspace key={`${current.id}:${current.full_name}`} repository={current} selectedIssue={investigationIssue} />}
+      {!demo && current && <InvestigationWorkspace key={`${current.id}:${current.full_name}`} repository={current} selectedIssue={investigationIssue} controlledReports={controlledReports} />}
       {!demo && (current ? <CodeIntelligence key={current.id} repository={current} /> : <CodeSearchEmpty unauthenticated={unauthenticated} unavailable={loading || !!error} />)}
       <footer className="dashboard-footer"><span><span className="footer-live-dot" /> Refreshes every {demo ? 5 : 30} seconds</span><span>At-least-once delivery <span aria-hidden="true">·</span> Idempotent processing</span></footer>
       </div>

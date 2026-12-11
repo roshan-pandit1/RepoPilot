@@ -553,7 +553,10 @@ def test_mocked_validation_does_not_publish_stale_source(client, factory, github
     process_patch(proposal, factory, github_auth)
     with factory() as db:
         task = db.get(PatchProposal, proposal)
-        assert task.status == "failed" and task.test_result["status"] == "pending"
+        # Source-identity changes are classified as stale by the patch worker;
+        # no result from the old source may be published.
+        assert task.status == "stale" and task.error_code == "issue_or_snapshot_changed"
+        assert task.test_result["status"] == "pending"
 
 
 @pytest.mark.skipif(os.environ.get("REPOPILOT_P4_ACTUAL") != "1", reason="explicit isolated synthetic execution required")
