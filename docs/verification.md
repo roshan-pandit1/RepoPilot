@@ -6191,3 +6191,12 @@ passed; no live installation was configured.
 simulated revocation cleared displayed evidence. Exact evidence classes, counts,
 remaining risks and setup guidance are in
 [commercial-first-developer-pilot.md](commercial-first-developer-pilot.md).
+
+## Phase 4A.8 guest diagnostic
+
+An offline, no-model Apple Virtualization reference booted a minimal Linux
+shell and passed a fixed two-way virtio fixture. The earlier silent Debian
+kernel result remains unexplained; authenticated report transport and
+model-capable isolation remain blocked. Focused counts, sandbox limitations,
+failed attempts and reproduction details are in
+[phase4a8-linux-guest-transport.md](phase4a8-linux-guest-transport.md).
