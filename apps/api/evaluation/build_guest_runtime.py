@@ -9,7 +9,10 @@ import subprocess
 HERE = Path(__file__).resolve().parent
 
 
-def build(target, media=None, relay=False, load_stage=None, worker_public_key="", rehearse_worker=False):
+def build(target, media=None, relay=False, load_stage=None, worker_public_key="", rehearse_worker=False,
+          recovery_probe=None):
+    if recovery_probe and (recovery_probe not in ("clean", "pressure") or media or relay or load_stage or worker_public_key or rehearse_worker):
+        raise ValueError("recovery probe requires a dedicated model-free guest")
     if worker_public_key and (not relay or load_stage or len(base64.b64decode(worker_public_key, validate=True)) != 32):
         raise ValueError('reasoning requires a dedicated signed relay and a raw Ed25519 public key')
     if rehearse_worker and not worker_public_key:
@@ -21,7 +24,7 @@ def build(target, media=None, relay=False, load_stage=None, worker_public_key=""
     if load_stage:
         if not metadata or relay or load_stage not in ('rehearsal', 'load-only'):
             raise ValueError('load qualification requires dedicated read-only media and no host relay')
-        files.append('guest_model_load.py')
+        files.extend(['guest_model_load.py', 'guest_pressure_samples.py'])
     if relay:
         if not metadata:
             raise ValueError('runtime media required for the supervised daemon')
@@ -29,6 +32,8 @@ def build(target, media=None, relay=False, load_stage=None, worker_public_key=""
     commands = ['stty -echo', '/usr/bin/mount -t proc proc /proc && /usr/bin/mount -t sysfs sys /sys'
                 ' && /usr/bin/mount -t tmpfs -o size=32m,nosuid,nodev tmpfs /run'
                 ' && /usr/bin/mount -t cgroup2 none /sys/fs/cgroup || /sbin/poweroff -ff']
+    if recovery_probe:
+        files = ['guest_cgroup.py', 'guest_pressure_samples.py']
     for name in files:
         encoded = base64.b64encode((HERE / name).read_bytes()).decode()
         # Each console input line must fit the Linux terminal's canonical line limit.
@@ -46,6 +51,8 @@ def build(target, media=None, relay=False, load_stage=None, worker_public_key=""
         if relay:
             main = ('from guest_cgroup import initialize; initialize(); '
                     f'from guest_ollama_metadata import run; run(relay=True, reasoning={bool(worker_public_key) and not rehearse_worker})')
+    elif recovery_probe:
+        main = 'from guest_pressure_samples import controlled_probe; controlled_probe()'
     else:
         main = 'from guest_controlled_report import run; run()'
     commands.extend(["cd /run && /usr/bin/python3 -B -u - <<'RP_PROGRAM'", 'import traceback', 'try:',
@@ -63,8 +70,10 @@ def build(target, media=None, relay=False, load_stage=None, worker_public_key=""
     generated.write_text('let isMetadataBuild = ' + str(metadata).lower()
                          + '\nlet isLoadQualification = ' + str(bool(load_stage)).lower()
                          + '\nlet modelCapableBuild = ' + str(bool(worker_public_key) and not rehearse_worker).lower()
+                         + '\nlet genuineLoadBuild = ' + str(load_stage == 'load-only').lower()
+                         + '\nlet recoveryProbe = ' + json.dumps(recovery_probe or '')
                          + '\nlet workerPublicKey = ' + json.dumps(worker_public_key)
-                         + '\nlet useRelay = ' + str(relay or not metadata).lower()
+                         + '\nlet useRelay = ' + str(relay or (not metadata and not recovery_probe)).lower()
                          + '\nlet metadataMediaDigest = "' + digest + '"\nlet guestBootstrap = '
                          + json.dumps('\n'.join(commands) + '\n') + '\n')
     binary = target / 'guest-runtime'
@@ -85,5 +94,8 @@ if __name__ == '__main__':
                         help='dedicated no-relay executable; the load-only binary requires separate execution approval')
     parser.add_argument('--worker-public-key', default='', help='enroll a separately approved reasoning worker (base64 Ed25519 public key)')
     parser.add_argument('--rehearse-worker', action='store_true', help='sign the worker challenge but respond with a controlled chat fixture')
+    parser.add_argument('--recovery-probe', choices=['clean', 'pressure'],
+                        help='2 GiB offline controlled workload without model media or a relay')
     args = parser.parse_args()
-    build(args.target, args.metadata_media, args.daemon_relay, args.load_stage, args.worker_public_key, args.rehearse_worker)
+    build(args.target, args.metadata_media, args.daemon_relay, args.load_stage, args.worker_public_key, args.rehearse_worker,
+          args.recovery_probe)

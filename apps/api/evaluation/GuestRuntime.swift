@@ -6,7 +6,21 @@ import Virtualization
 
 enum Failure: Error { case invalidArtifact, invalidFrame, guestFailed }
 
-func log(_ text: String) { FileHandle.standardError.write(Data((text + "\n").utf8)) }
+// Diagnostics must never hold up VM termination. Bound pending writes even if stderr stalls.
+private let diagnosticQueue = DispatchQueue(label: "org.repopilot.load-diagnostics")
+private let diagnosticSlots = DispatchSemaphore(value: 32)
+func log(_ text: String) {
+    if isLoadQualification || !recoveryProbe.isEmpty {
+        guard diagnosticSlots.wait(timeout: .now()) == .success else { return }
+        let data = Data("host_ns=\(DispatchTime.now().uptimeNanoseconds) \(text.prefix(2048))\n".utf8)
+        diagnosticQueue.async {
+            defer { diagnosticSlots.signal() }
+            try? FileHandle.standardError.write(contentsOf: data)
+        }
+    } else {
+        FileHandle.standardError.write(Data((text + "\n").utf8))
+    }
+}
 
 // APFS private copy, unlinked before hashing. Keep the exact open inode for the lifetime of the VM.
 func pin<H: HashFunction>(_ url: URL, _ hash: H, _ expected: String) throws -> FileHandle {
@@ -29,6 +43,19 @@ func pin<H: HashFunction>(_ url: URL, _ hash: H, _ expected: String) throws -> F
         else { throw Failure.invalidArtifact }
     try file.seek(toOffset: 0)
     return file
+}
+
+// The external 60-second preflight also checks swapout stability. Recheck raw free
+// pages here, after pinning the artifacts and before VZ can allocate guest memory.
+func loadHeadroom() -> Bool {
+    var stats = vm_statistics64()
+    var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64>.size / MemoryLayout<integer_t>.size)
+    let result = withUnsafeMutablePointer(to: &stats) {
+        $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+            host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &count)
+        }
+    }
+    return result == KERN_SUCCESS && UInt64(stats.free_count) * UInt64(vm_kernel_page_size) >= 8 << 30
 }
 
 func exact(_ fd: Int32, size: Int) throws -> Data {
@@ -64,6 +91,8 @@ final class Runtime: NSObject, VZVirtualMachineDelegate {
     var sent = false
     var connecting = false
     var finished = false
+    var stopCode: Int32 = 1
+    var previousPressure: Int32?
 
     init(arguments args: [String]) throws {
         // A controlled-only build cannot attach runtime/model media at all.
@@ -96,6 +125,7 @@ final class Runtime: NSObject, VZVirtualMachineDelegate {
             let media = URL(fileURLWithPath: args[3])
             disks.append(try pin(media, SHA256(), metadataMediaDigest))
         }
+        if genuineLoadBuild && !loadHeadroom() { throw Failure.invalidArtifact }
         pins = [kernelFile] + disks
         for file in disks {
             let url = URL(fileURLWithPath: "/dev/fd/\(file.fileDescriptor)")
@@ -118,12 +148,13 @@ final class Runtime: NSObject, VZVirtualMachineDelegate {
         vm.delegate = self
     }
 
-    func stopFailed() {
+    func stopFailed(_ code: Int32 = 1, reason: String = "guest_failure") {
         guard !finished else { return }
-        log("guest_stop_failed sent=\(sent) connecting=\(connecting) complete=\(started)")
         finished = true
-        if vm.canStop { vm.stop { _ in exit(1) } }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { exit(1) }
+        stopCode = code
+        if vm.canStop { vm.stop { _ in exit(code) } }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { exit(code) }
+        log("guest_stop reason=\(reason) exit=\(code) sent=\(sent) complete=\(started)")
     }
 
     func console(_ data: Data) {
@@ -133,6 +164,17 @@ final class Runtime: NSObject, VZVirtualMachineDelegate {
             let line = String(tail[..<idx]).trimmingCharacters(in: .whitespacesAndNewlines)
             tail.removeSubrange(...idx)
             if metadata && (line.contains("mount:") || line.contains("not found") || line.contains("error while") || line.contains("Permission denied") || line.contains("Invalid argument") || line.hasPrefix("Traceback") || line.contains("syntax error")) { log(String(line.prefix(240))) }
+            if isLoadQualification || !recoveryProbe.isEmpty {
+                if line.hasPrefix("RP_SAMPLE ") && line.utf8.count <= 2048 {
+                    log(line)
+                    if recoveryProbe == "pressure",
+                       let record = try? JSONSerialization.jsonObject(with: Data(line.dropFirst(10).utf8)) as? [String: Any],
+                       let seq = record["seq"] as? Int, seq >= 3, record["pids.current"] as? Int == 2 {
+                        enforcePressure(2, controlled: true)
+                    }
+                }
+                if line.hasPrefix("RP_PHASE ") && line.utf8.count <= 160 { log(line) }
+            }
             if line.hasPrefix("RP_RESULT ") || line.hasPrefix("RP_ERROR ") { log(line) }
             if line.contains("Run /bin/sh as init process") && !sent {
                 log("sending fixed bootstrap"); sent = true
@@ -207,8 +249,8 @@ final class Runtime: NSObject, VZVirtualMachineDelegate {
             log("virtualization start callback")
             if case .failure(let error) = result { log("VM start failed: \(error.localizedDescription)"); exit(1) }
         }
-        if isLoadQualification || modelCapableBuild { checkPressure() }
-        DispatchQueue.main.asyncAfter(deadline: .now() + (isLoadQualification ? 150 : 75)) { self.stopFailed() }
+        if isLoadQualification || modelCapableBuild || !recoveryProbe.isEmpty { checkPressure() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + (isLoadQualification ? 150 : 75)) { self.stopFailed(76, reason: "outer_deadline") }
         RunLoop.main.run()
     }
 
@@ -217,17 +259,32 @@ final class Runtime: NSObject, VZVirtualMachineDelegate {
         var pressure: Int32 = 0
         var length = MemoryLayout<Int32>.size
         guard sysctlbyname("kern.memorystatus_vm_pressure_level", &pressure, &length, nil, 0) == 0,
-              pressure == 1 else { log("host_pressure_stop level=\(pressure) errno=\(errno)"); stopFailed(); return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { self.checkPressure() }
+              length == MemoryLayout<Int32>.size else {
+            stopFailed(75, reason: "host_pressure_unavailable")
+            return
+        }
+        enforcePressure(pressure)
+        if !finished { DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { self.checkPressure() } }
+    }
+
+    func enforcePressure(_ level: Int32, controlled: Bool = false) {
+        if level != 1 {
+            stopFailed(controlled ? 77 : 74, reason: controlled ? "controlled_pressure_level_2" : "host_pressure_level_\(level)")
+            return
+        }
+        if previousPressure != level {
+            previousPressure = level
+            log("host_pressure_level=\(level)")
+        }
     }
 
     func guestDidStop(_ virtualMachine: VZVirtualMachine) {
         log("guestDidStop complete=\(started) relayComplete=\(relayComplete)")
-        exit(!finished && started && (!useRelay || relayComplete) ? 0 : 1)
+        exit(finished ? stopCode : (started && (!useRelay || relayComplete) ? 0 : 1))
     }
     func virtualMachine(_ virtualMachine: VZVirtualMachine, didStopWithError error: Error) {
         log("VM failed: \(error.localizedDescription)")
-        exit(1)
+        exit(finished ? stopCode : 1)
     }
 }
 

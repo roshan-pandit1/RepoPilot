@@ -173,8 +173,12 @@ def run(*, relay=False, load_stage=None, reasoning=False):
     limits = dict(memory=(6 << 30) if relay or load_stage else (384 << 20), tasks=128 if relay or load_stage else 64,
                   quota=300000 if relay or load_stage else 100000)
     tree = ServiceTree('ollamaservice', **limits)
+    sampler = None
     started = time.monotonic()
     try:
+        if load_stage:
+            from guest_pressure_samples import start_sampler
+            sampler = start_sampler()
         tree.start(['/usr/bin/python3', '-B', '/run/guest_ollama_metadata.py', 'verify-and-serve'], env={'HOME': str(home), 'TMPDIR': str(home),
                    'PATH': '/usr/bin:/bin', 'OLLAMA_MODELS': str(models), 'OLLAMA_NO_CLOUD': '1',
                    'OLLAMA_NOPRUNE': '1', 'OLLAMA_HOST': '127.0.0.1:11434', 'OLLAMA_NUM_PARALLEL': '1'},
@@ -250,6 +254,9 @@ def run(*, relay=False, load_stage=None, reasoning=False):
         tree.proc.terminate()
         tree.proc.wait(timeout=3)
     finally:
+        if sampler is not None:
+            sampler.kill()
+        # close() kills the entire service cgroup before reaping guest children.
         cleanup = tree.close()
         emit('daemon_cleanup', cleanup)
         if cleanup['tasks'] or cleanup['populated']:

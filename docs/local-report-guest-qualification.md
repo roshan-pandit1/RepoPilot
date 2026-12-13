@@ -63,3 +63,62 @@ The separately compiled load-only supervisor passed strict code-signature verifi
 ## Release regression
 
 The final full backend run on a fresh disposable PostgreSQL cluster collected 1,989 tests. It finished in 275.29 seconds with 1,933 passed, 56 skipped, zero failures and zero errors. Twenty cases from `test_guest_report_runtime.py` are included in that total. The skips required opt-in worker or macOS sandbox environments (26), additional explicitly marked PostgreSQL targets (20), isolated synthetic execution or benchmark capture (6), a disposable parser broker (2), approved real-source capture (1), or a trusted host report (1). Pytest emitted one configuration warning and Alembic emitted one deprecation warning. Ruff and the Git whitespace checks passed. A preceding interrupted invocation stopped at 90% and produced no JUnit result.
+
+## Stage B recovery after the host pressure cutoff
+
+The previously authorized genuine load ended at macOS pressure level 2. The last guest
+record identified the expected tag and zero resident models. It established neither the
+start of loading nor a guest OOM. That one-shot authorization is consumed.
+
+For a future retry, retain the 7 GiB guest, 6 GiB service cap, four vCPUs, three CPU
+equivalents, 128 tasks, zero guest/service swap, 8,192-token context, empty messages,
+30-second keep-alive, 120-second service watchdog and 150-second VM deadline. Explicit
+unload uses a zero keep-alive. One load is the maximum and automatic retries are zero.
+Retain the existing offline image pins, identity checks and one-use authorization marker.
+A new artifact pin and a new, separately approved marker are required for a new attempt.
+
+### Admission
+
+Run `python3 apps/api/evaluation/stage_b_headroom.py` on the intended Mac immediately
+before a separately authorized attempt. Require exit 0, normal kernel pressure,
+at least 8 GiB of raw free pages and no increase in cumulative swapouts over 60 seconds.
+The 8 GiB threshold reserves the 7 GiB guest allocation plus 1 GiB and is a conservative
+admission policy. It does not establish a measured model working set. The load-only
+binary rechecks free pages after pinning the three artifacts. Runtime pressure checks
+remain mandatory even after preflight succeeds. Leave the launch blocked on a failed
+check. Any host workload changes need separate operator authorization.
+
+### Capturing a cutoff
+
+Start `python3 apps/api/evaluation/stage_b_capture.py EVIDENCE_DIRECTORY` before the
+one-shot launcher, using a new owner-only directory. Wait for the first complete row in
+`host-samples.jsonl`. Keep the launcher's independent host guard, before/after process
+census, `launch.json`, `exit.json` and unbuffered `supervisor.log` capture. The sidecar
+only observes. It never launches or stops a process. Its 180-second observation bound
+does not change either execution deadline.
+
+The disconnected guest samples service cgroup counters every 250 ms in a separate
+process. Kernel reads are bounded in size and serial output is nonblocking. The host
+admits at most 32 pending asynchronous diagnostic writes. A congested or abruptly
+closed channel can lose records. The last complete sample has its own timestamp and
+sequence number. `memory.peak` and `pids.peak` are cumulative up to that sample only.
+The host stores process RSS in KiB and identifies newly observed VM process candidates.
+Concurrent VM identities can be ambiguous. RSS does not measure total guest memory.
+
+Use the exit record if the last diagnostic write was lost. Supervisor exits 74, 75 and
+76 identify a pressure cutoff, a pressure read failure and the outer deadline.
+Exit 77 is exclusive to the model-free controlled pressure probe. A recorded request
+phase means that the client was about to call the endpoint. Load acknowledgment and
+resident identity verification each require their own later record. A stopped VM can
+leave guest exit codes, final cgroup counters and model residency unavailable.
+
+### Model-free verification
+
+Build each recovery probe into a fresh directory using
+`python3 apps/api/evaluation/build_guest_runtime.py BUILD_DIRECTORY --recovery-probe clean`
+or `--recovery-probe pressure`. Both accept only the pinned kernel and root filesystem as
+runtime arguments. Neither attaches model media or exposes a relay. The clean workload
+starts a parent and child under a 64 MiB cap. The pressure probe injects level 2 into
+the same termination handler after receiving a sample with both tasks. A successful
+test requires the expected supervisor exit, preserved samples and an empty post-stop
+host census. The clean run additionally requires zero tasks in the final guest cgroup.

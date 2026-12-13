@@ -15,6 +15,7 @@ import time
 
 from guest_ollama_metadata import MODEL, REGISTRY
 from guest_resource_checks import emit
+from guest_pressure_samples import phase
 
 
 def exchange(port, method, path, payload=None):
@@ -49,20 +50,26 @@ def transition(port, reason):
 def observe(port):
     if exchange(port, 'GET', '/api/ps').get('models') != []:
         raise ValueError('model already loaded')
+    phase('load_requested')
     started = time.monotonic()
     transition(port, 'load')
     load_seconds = time.monotonic() - started
+    phase('load_acknowledged')
     rows = exchange(port, 'GET', '/api/ps').get('models')
     if (not isinstance(rows, list) or len(rows) != 1 or rows[0].get('name') != MODEL
             or rows[0].get('digest') != REGISTRY):
         raise ValueError('resident model identity unavailable')
+    phase('resident_identity_verified')
+    phase('unload_requested')
     started = time.monotonic()
     transition(port, 'unload')
     while exchange(port, 'GET', '/api/ps').get('models') != []:
         if time.monotonic() - started >= 5:
             raise TimeoutError('model remained resident')
         time.sleep(.05)
-    return {'load_seconds': load_seconds, 'unload_seconds': time.monotonic()-started,
+    unloaded = time.monotonic() - started
+    phase('empty_residency_verified')
+    return {'load_seconds': load_seconds, 'unload_seconds': unloaded,
             'resident_digest': REGISTRY, 'models_after_unload': 0}
 
 
