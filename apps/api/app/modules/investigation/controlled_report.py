@@ -1,4 +1,4 @@
-"""Controlled synthetic report protocol; this module cannot call a model server."""
+"""Controlled synthetic report protocol with in-process and isolated guest responders."""
 from datetime import timedelta
 from hashlib import sha256
 from hmac import compare_digest
@@ -16,7 +16,7 @@ from app.modules.investigation.report_model import ModelError, build_package, mo
 from app.modules.investigation.reporting import evidence_inputs
 from app.modules.investigation.retrieval import InvalidEvidence, SnapshotUnavailable, readable_snapshot
 from app.modules.patches.guarded_transport import GuardedPilotTransport
-from app.modules.patches.inference_ledger import LedgerError, PilotLedger, canonical_identity
+from app.modules.patches.inference_ledger import BOUND_VERSIONS, REASONING_VERSION, LedgerError, PilotLedger, canonical_identity
 
 CASES = {"exact_function": ("process_sync fails", "The named function is involved."),
          "ambiguous": ("Repository access is unavailable", "Several modules may be involved."),
@@ -153,10 +153,12 @@ def worker_model(settings, factory, task, identity, request):
                 snapshot = readable_snapshot(db, parent)
                 rebuilt, _ = scope(db, parent, snapshot, identity["case_id"], task.tenant_id)
                 rebuilt["issued_at"], rebuilt["expires_at"] = identity["issued_at"], identity["expires_at"]
-                if identity["version"] == "pilot-report-operator-identity-v2":
+                if identity["version"] in BOUND_VERSIONS:
                     from app.modules.investigation.operator_report_approval import bind_operator_identity
                     rebuilt = bind_operator_identity(rebuilt, report_job_id=task.id, user_id=task.user_id,
-                                                     session_hash=task.session_hash)
+                                                     session_hash=task.session_hash,
+                        reasoning_cdhash=settings.investigation_reasoning_guest_cdhash if identity["version"] == REASONING_VERSION else "",
+                        rehearsal=settings.investigation_reasoning_guest_rehearsal)
                 if not compare_digest(canonical_identity(rebuilt), canonical_identity(identity)):
                     raise LedgerError("approval_invalid")
             except (ModelError, InvalidEvidence, SnapshotUnavailable, KeyError, TypeError, ValueError):
@@ -164,8 +166,23 @@ def worker_model(settings, factory, task, identity, request):
             return identity
     try:
         ledger = PilotLedger(Path(settings.investigation_controlled_ledger_dir))
+        reasoning = identity.get("version") == REASONING_VERSION
+        directory = settings.investigation_reasoning_guest_dir if reasoning else settings.investigation_controlled_guest_dir
+        if reasoning and not directory:
+            raise LedgerError("reasoning_guest_unavailable")
+        if directory:
+            from app.modules.investigation.guest_report_transport import GuestReportTransport
+            from app.modules.investigation.operator_report_approval import require_operator_approval
+            current()
+            require_operator_approval(ledger, identity, tenant_id=task.tenant_id, report_job_id=task.id,
+                                     user_id=task.user_id, session_hash=task.session_hash)
+            inner = GuestReportTransport(Path(directory), identity,
+                fault="none" if reasoning else settings.investigation_controlled_guest_fault,
+                reasoning_cdhash=settings.investigation_reasoning_guest_cdhash if reasoning else "")
+        else:
+            inner = httpx.MockTransport(_controlled_response)
         transport = GuardedPilotTransport(ledger=ledger, identity=identity, frozen_request=request,
-            resolve_current_identity=current, inner=httpx.MockTransport(_controlled_response))
+            resolve_current_identity=current, inner=inner)
         return OllamaInvestigationModel(transport)
     except LedgerError:
         raise ModelError("model_not_enabled") from None

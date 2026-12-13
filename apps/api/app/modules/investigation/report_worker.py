@@ -373,7 +373,9 @@ def process_report(job_id: str, factory=None, github=None, model=None):
                 'omitted_evidence_ids': list(usage.omitted_evidence_ids),
             }
             if controlled_selected:
-                context_metadata['execution_mode'] = 'controlled'
+                from app.modules.patches.inference_ledger import REASONING_VERSION
+                if controlled_identity['version'] != REASONING_VERSION or controlled_identity['response_kind'] == 'controlled':
+                    context_metadata['execution_mode'] = 'controlled'
         report_values = dict(id=str(uuid4()), report_job_id=job_id, investigation_id=parent_id,
             snapshot_id=snapshot_id, repository_id=repo_id, tenant_id=identity.tenant_id, commit_sha=commit,
             provider=model.provider, model=model.model, payload=draft, input_tokens=usage.input_tokens,

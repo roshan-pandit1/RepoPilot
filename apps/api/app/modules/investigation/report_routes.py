@@ -117,9 +117,10 @@ class ReportEnvelope(BaseModel):
 
 
 class ControlledReportAction(BaseModel):
-    """Two-step consent for deterministic test responses only."""
+    """Held synthetic requests distinguish controlled responses from enrolled reasoning jobs."""
     model_config = ConfigDict(extra='forbid')
-    action: Literal['preview', 'confirm', 'prepare_operator', 'release_operator', 'abandon_expired_operator']
+    action: Literal['preview', 'confirm', 'prepare_operator', 'release_operator', 'abandon_expired_operator',
+                    'prepare_reasoning', 'release_reasoning', 'abandon_expired_reasoning']
     case_id: Literal['exact_function', 'ambiguous', 'no_evidence']
     request_sha256: str | None = Field(default=None, pattern=r'^[0-9a-f]{64}$')
 
@@ -280,7 +281,15 @@ def request_report(request: Request, repository_id: int = Path(gt=0, lt=2**63), 
         from app.modules.investigation.controlled_report import enabled, scope
         if not enabled(settings):
             raise HTTPException(404, 'Controlled report mode is unavailable')
-        if body.action == 'abandon_expired_operator':
+        from app.modules.patches.inference_ledger import REASONING_VERSION
+        reasoning = body.action.endswith('_reasoning')
+        if reasoning and not settings.investigation_reasoning_guest_dir:
+            raise HTTPException(409, 'Synthetic reasoning guest is unavailable')
+        expected_version = REASONING_VERSION if reasoning else 'pilot-report-operator-identity-v2'
+        reasoning_cdhash = settings.investigation_reasoning_guest_cdhash if reasoning else ''
+        rehearsal = reasoning and settings.investigation_reasoning_guest_rehearsal
+        provider_name = 'ollama' if reasoning and not rehearsal else 'controlled'
+        if body.action in ('abandon_expired_operator', 'abandon_expired_reasoning'):
             # Recovery preserves the original job and approval: never re-arm a
             # digest, create another report, or silently approve an attempt.
             if identity.demo or not identity.session_hash or body.request_sha256 is not None or not task:
@@ -291,7 +300,7 @@ def request_report(request: Request, repository_id: int = Path(gt=0, lt=2**63), 
                     or approval.tenant_id != identity.tenant_id or approval.repository_id != repository_id
                     or approval.user_id != identity.user_id or approval.session_hash != identity.session_hash
                     or not isinstance(approval.identity, dict)
-                    or approval.identity.get('version') != 'pilot-report-operator-identity-v2'
+                    or approval.identity.get('version') != expected_version
                     or approval.identity.get('case_id') != body.case_id
                     or approval.request_sha256 != approval.identity.get('request_sha256')
                     or utc(approval.expires_at) > now()):
@@ -307,8 +316,8 @@ def request_report(request: Request, repository_id: int = Path(gt=0, lt=2**63), 
             elif task.status != 'cancelled' or task.error_code != 'approval_expired':
                 raise HTTPException(409, 'Expired report request cannot be cancelled')
             db.commit()
-            return {'report_job_id': task.id, 'status': task.status, 'provider': 'controlled'}
-        if body.action in ('prepare_operator', 'release_operator'):
+            return {'report_job_id': task.id, 'status': task.status, 'provider': provider_name}
+        if body.action in ('prepare_operator', 'release_operator', 'prepare_reasoning', 'release_reasoning'):
             from app.modules.investigation.operator_report_approval import (
                 bind_operator_identity, prepare_operator_request, require_operator_approval,
             )
@@ -319,7 +328,7 @@ def request_report(request: Request, repository_id: int = Path(gt=0, lt=2**63), 
             try:
                 ledger = PilotLedger(FilePath(settings.investigation_controlled_ledger_dir))
                 if task is None:
-                    if body.action != 'prepare_operator' or body.request_sha256 is not None:
+                    if body.action not in ('prepare_operator', 'prepare_reasoning') or body.request_sha256 is not None:
                         raise HTTPException(409, 'Prepare the report before approval')
                     local_identity, _ = scope(db, parent, snapshot, body.case_id, identity.tenant_id)
                     task = InvestigationReportJob(id=str(uuid4()), investigation_id=parent.id,
@@ -329,7 +338,7 @@ def request_report(request: Request, repository_id: int = Path(gt=0, lt=2**63), 
                     db.add(task)
                     db.flush()
                     bound = bind_operator_identity(local_identity, report_job_id=task.id,
-                        user_id=identity.user_id, session_hash=identity.session_hash)
+                        user_id=identity.user_id, session_hash=identity.session_hash, reasoning_cdhash=reasoning_cdhash, rehearsal=rehearsal)
                     key = prepare_operator_request(ledger, bound, tenant_id=identity.tenant_id,
                         report_job_id=task.id, user_id=identity.user_id, session_hash=identity.session_hash)
                     db.add(InvestigationControlledReportApproval(job_id=task.id, repository_id=repository_id,
@@ -343,7 +352,9 @@ def request_report(request: Request, repository_id: int = Path(gt=0, lt=2**63), 
                             or not isinstance(approval.identity, dict)
                             or approval.user_id != identity.user_id or approval.session_hash != identity.session_hash
                             or approval.tenant_id != identity.tenant_id or approval.repository_id != repository_id
-                            or approval.identity.get('version') != 'pilot-report-operator-identity-v2'
+                            or approval.identity.get('version') != expected_version
+                            or (reasoning and (approval.identity.get('supervisor_cdhash') != reasoning_cdhash
+                                or approval.identity.get('response_kind') != ('controlled' if rehearsal else 'ollama')))
                             or approval.identity.get('case_id') != body.case_id
                             or approval.request_sha256 != approval.identity.get('request_sha256')
                             or utc(approval.expires_at) <= now()):
@@ -351,7 +362,7 @@ def request_report(request: Request, repository_id: int = Path(gt=0, lt=2**63), 
                     bound = approval.identity
                     key = prepare_operator_request(ledger, bound, tenant_id=identity.tenant_id,
                         report_job_id=task.id, user_id=identity.user_id, session_hash=identity.session_hash)
-                    if body.action == 'release_operator':
+                    if body.action in ('release_operator', 'release_reasoning'):
                         if not body.request_sha256 or not compare_digest(bound['request_sha256'], body.request_sha256):
                             raise HTTPException(409, 'Report confirmation changed')
                         if task.status == 'held':
@@ -359,7 +370,7 @@ def request_report(request: Request, repository_id: int = Path(gt=0, lt=2**63), 
                             refreshed, _ = scope(db, parent, snapshot, body.case_id, identity.tenant_id)
                             refreshed['issued_at'], refreshed['expires_at'] = bound['issued_at'], bound['expires_at']
                             refreshed = bind_operator_identity(refreshed, report_job_id=task.id,
-                                user_id=identity.user_id, session_hash=identity.session_hash)
+                                user_id=identity.user_id, session_hash=identity.session_hash, reasoning_cdhash=reasoning_cdhash, rehearsal=rehearsal)
                             if not compare_digest(canonical_identity(refreshed), canonical_identity(bound)):
                                 raise HTTPException(409, 'Report evidence changed')
                             require_operator_approval(ledger, bound, tenant_id=identity.tenant_id,
@@ -367,7 +378,7 @@ def request_report(request: Request, repository_id: int = Path(gt=0, lt=2**63), 
                             task.status = 'queued'
                             db.add(InvestigationReportOutbox(job_id=task.id, repository_id=repository_id,
                                 tenant_id=identity.tenant_id))
-                result = {'report_job_id': task.id, 'status': task.status, 'provider': 'controlled',
+                result = {'report_job_id': task.id, 'status': task.status, 'provider': provider_name,
                           'approval_key': key, 'request_sha256': bound['request_sha256'],
                           'request_bytes': bound['request_bytes']}
                 db.commit()
@@ -377,7 +388,8 @@ def request_report(request: Request, repository_id: int = Path(gt=0, lt=2**63), 
                 raise HTTPException(409, 'Operator approval is unavailable or expired') from None
         if task:
             existing = db.get(InvestigationControlledReportApproval, task.id)
-            if not existing or existing.identity.get('case_id') != body.case_id:
+            if (not existing or existing.identity.get('case_id') != body.case_id
+                    or existing.identity.get('version') == REASONING_VERSION):
                 raise HTTPException(409, 'A different report was already requested')
             if body.action == 'confirm' and (not body.request_sha256
                     or not compare_digest(existing.request_sha256, body.request_sha256)):
@@ -427,8 +439,12 @@ def request_report(request: Request, repository_id: int = Path(gt=0, lt=2**63), 
         db.add(InvestigationReportOutbox(job_id=task.id, repository_id=repository_id, tenant_id=identity.tenant_id))
     selection = db.get(InvestigationProviderSelection, task.id)
     controlled = task.controlled_selection
+    selection_approval = db.get(InvestigationControlledReportApproval, task.id) if controlled else None
+    from app.modules.patches.inference_ledger import REASONING_VERSION
+    reasoning = (selection_approval and selection_approval.identity.get('version') == REASONING_VERSION
+                 and selection_approval.identity.get('response_kind') == 'ollama')
     result = {'report_job_id': task.id, 'status': task.status,
-              'provider': 'controlled' if controlled else 'openai' if selection else 'mock'}
+              'provider': 'ollama' if reasoning else 'controlled' if controlled else 'openai' if selection else 'mock'}
     db.commit()
     return result
 

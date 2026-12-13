@@ -14,7 +14,7 @@ from typing import Callable
 
 import httpx
 
-from app.modules.patches.inference_ledger import LedgerError, canonical_identity
+from app.modules.patches.inference_ledger import BOUND_VERSIONS, REASONING_VERSION, LedgerError, canonical_identity
 
 
 def _no_duplicates(items):
@@ -83,13 +83,14 @@ class GuardedPilotTransport(httpx.AsyncBaseTransport):
                 or not 1 <= options["num_ctx"] <= 8192 or type(options.get("num_predict")) is not int
                 or not 1 <= options["num_predict"] <= 2048):
             raise LedgerError("invalid_transport_configuration")
-        if identity.get("version") in {"pilot-report-inference-identity-v1", "pilot-report-operator-identity-v2"}:
+        if identity.get("version") in {"pilot-report-inference-identity-v1", *BOUND_VERSIONS}:
             self._validate_report_request(payload, identity)
-        # Operator-bound report identities are preparation-only in this phase.
-        # They cannot be sent to a daemon, regardless of application settings.
-        if (identity.get("version") == "pilot-report-operator-identity-v2"
-                and type(inner) is not httpx.MockTransport):
+        if identity.get("version") == REASONING_VERSION and type(inner) is httpx.MockTransport:
             raise LedgerError("real_report_transport_not_enabled")
+        if identity.get("version") in BOUND_VERSIONS and type(inner) is not httpx.MockTransport:
+            from app.modules.investigation.guest_report_transport import GuestReportTransport
+            if type(inner) is not GuestReportTransport or inner.identity_digest != self._identity_sha256:
+                raise LedgerError("real_report_transport_not_enabled")
 
     @property
     def approved_identity(self) -> dict:
@@ -252,6 +253,8 @@ class GuardedPilotTransport(httpx.AsyncBaseTransport):
         token = self._ledger.claim(self._identity, request_sha256=self._digest, request_bytes=len(body))
         self._claim_token = token
         try:
+            if self._identity["version"] == REASONING_VERSION:
+                self._inner.authorize_claim(self._ledger, self._identity, token)
             return await self._inner.handle_async_request(request)
         except (Exception, asyncio.CancelledError):
             try:

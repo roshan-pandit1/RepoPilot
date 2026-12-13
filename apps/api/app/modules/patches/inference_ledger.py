@@ -29,6 +29,8 @@ _KEYS = {"version", "tenant_id", "target_repository_id", "target_repository_name
          "origin_repository_name", "issue_id", "issue_number", "issue_body_sha256", "commit_sha", "investigation_id",
          "snapshot_id", "manifest_sha256", "evidence", "sources", "model", "model_sha256", "endpoint",
          "timeout_seconds", "input_bytes", "output_bytes", "request_sha256", "request_bytes", "transport"}
+REASONING_VERSION = "pilot-report-operator-reasoning-v3"
+BOUND_VERSIONS = {"pilot-report-operator-identity-v2", REASONING_VERSION}
 _REPORT_KEYS = _KEYS | {"provider", "operation", "dataset_sha256", "case_id", "scope", "issued_at",
                         "expires_at", "max_requests"}
 _BOUND_REPORT_KEYS = _REPORT_KEYS | {"report_job_id", "report_user_id", "session_binding_sha256",
@@ -77,15 +79,21 @@ def canonical_identity(identity: dict) -> bytes:
     if not isinstance(identity, dict):
         raise LedgerError("identity_invalid")
     version = identity.get("version")
-    report_scope = version in {"pilot-report-inference-identity-v1", "pilot-report-operator-identity-v2"}
-    expected_keys = _BOUND_REPORT_KEYS if version == "pilot-report-operator-identity-v2" else (
+    report_scope = version == "pilot-report-inference-identity-v1" or version in BOUND_VERSIONS
+    expected_keys = _BOUND_REPORT_KEYS if version in BOUND_VERSIONS else (
         _REPORT_KEYS if report_scope else _KEYS)
+    if version == REASONING_VERSION:
+        expected_keys = expected_keys | {"supervisor_cdhash", "response_kind"}
+        if (not isinstance(identity.get("supervisor_cdhash"), str)
+                or not re.fullmatch(r"[0-9a-f]{40}", identity["supervisor_cdhash"])
+                or identity.get("response_kind") not in ("ollama", "controlled")):
+            raise LedgerError("identity_invalid")
     if set(identity) != expected_keys:
         raise LedgerError("identity_invalid")
     if (identity["version"] not in {"pilot-inference-identity-v1", "pilot-report-inference-identity-v1",
-                                     "pilot-report-operator-identity-v2"}
+                                     *BOUND_VERSIONS}
             or (report_scope and not _valid_report_scope(identity))
-            or (version == "pilot-report-operator-identity-v2" and not _valid_bound_report(identity))
+            or (version in BOUND_VERSIONS and not _valid_bound_report(identity))
             or not all(_id(identity[k]) for k in ("tenant_id", "target_repository_id", "origin_repository_id", "issue_id", "issue_number"))
             or not all(isinstance(identity[k], str) and _NAME.fullmatch(identity[k]) for k in ("target_repository_name", "origin_repository_name"))
             or not all(_hex(identity[k]) for k in ("issue_body_sha256", "manifest_sha256", "model_sha256", "request_sha256"))
@@ -182,7 +190,8 @@ def _valid_bound_report(identity: dict) -> bool:
     """A distinct identity prevents controlled test consent becoming operator consent."""
     return (_uuid(identity.get("report_job_id")) and _id(identity.get("report_user_id"))
             and _hex(identity.get("session_binding_sha256"))
-            and identity.get("approval_purpose") == "operator-synthetic-report-only")
+            and identity.get("approval_purpose") == ("operator-local-reasoning-only"
+                 if identity["version"] == REASONING_VERSION else "operator-synthetic-report-only"))
 
 
 def _stamp():
@@ -345,6 +354,16 @@ class PilotLedger:
             row = db.execute("SELECT identity,request_sha256,request_bytes,state FROM approvals WHERE identity_hash=?", (key,)).fetchone()
             if row != (raw, request_sha256, request_bytes, "APPROVED"):
                 raise LedgerError("claim_unavailable")
+            if identity["version"] == REASONING_VERSION:
+                # BEGIN IMMEDIATE serializes all workers using this experiment ledger.
+                # A lost response spends the case just as a successful response does.
+                spent = db.execute("SELECT 1 FROM approvals WHERE claim_token IS NOT NULL "
+                                   "AND json_extract(CAST(identity AS TEXT),'$.version')=? "
+                                   "AND json_extract(CAST(identity AS TEXT),'$.case_id')=? "
+                                   "AND json_extract(CAST(identity AS TEXT),'$.response_kind')=? LIMIT 1",
+                                   (REASONING_VERSION, identity["case_id"], identity["response_kind"])).fetchone()
+                if spent:
+                    raise LedgerError("reasoning_case_already_claimed")
             token = str(uuid4())
             result = db.execute("UPDATE approvals SET state='ATTEMPT_CLAIMED',claim_token=? WHERE identity_hash=? AND state='APPROVED'", (token, key))
             if result.rowcount != 1:
@@ -352,6 +371,19 @@ class PilotLedger:
             self._event(db, key, "ATTEMPT_CLAIMED")
             return token
         return self._transaction(operation)
+
+    def begin_guest_handoff(self, identity: dict, token: str) -> None:
+        raw = canonical_identity(identity)
+        key = sha256(raw).hexdigest()
+        if identity["version"] != REASONING_VERSION or not _uuid(token):
+            raise LedgerError("guest_claim_unavailable")
+        def operation(db):
+            row = db.execute("SELECT identity,claim_token,state FROM approvals WHERE identity_hash=?", (key,)).fetchone()
+            previous = db.execute("SELECT 1 FROM audit WHERE identity_hash=? AND event='GUEST_HANDOFF_STARTED'", (key,)).fetchone()
+            if row != (raw, token, "ATTEMPT_CLAIMED") or previous:
+                raise LedgerError("guest_claim_unavailable")
+            self._event(db, key, "GUEST_HANDOFF_STARTED")
+        self._transaction(operation)
 
     def finish(self, identity_hash: str, claim_token: str, outcome: str) -> None:
         if not _hex(identity_hash) or not _uuid(claim_token) or outcome not in _TERMINAL:

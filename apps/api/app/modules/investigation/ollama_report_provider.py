@@ -27,7 +27,7 @@ from app.modules.investigation.report_model import (
     validate_draft,
 )
 from app.modules.patches.guarded_transport import GuardedPilotTransport
-from app.modules.patches.inference_ledger import LedgerError, canonical_identity
+from app.modules.patches.inference_ledger import BOUND_VERSIONS, LedgerError, canonical_identity
 
 PROVIDER = "ollama"
 MODEL = "qwen2.5-coder:7b"
@@ -199,7 +199,7 @@ class OllamaInvestigationModel:
             canonical_identity(identity)
         except LedgerError:
             raise ModelError("model_not_enabled") from None
-        if (identity.get("version") not in {"pilot-report-inference-identity-v1", "pilot-report-operator-identity-v2"}
+        if (identity.get("version") not in {"pilot-report-inference-identity-v1", *BOUND_VERSIONS}
                 or identity.get("operation") != "investigation_report"
                 or identity.get("scope") != "synthetic_only"
                 or identity.get("model") != MODEL

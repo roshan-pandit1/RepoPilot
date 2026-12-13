@@ -73,6 +73,11 @@ class Settings(BaseSettings):
     # permits a connection to a model server or real provider.
     investigation_controlled_local_enabled: bool = False
     investigation_controlled_ledger_dir: str = ""
+    investigation_reasoning_guest_rehearsal: bool = False
+    investigation_reasoning_guest_dir: str = ""
+    investigation_reasoning_guest_cdhash: str = ""
+    investigation_controlled_guest_dir: str = ""
+    investigation_controlled_guest_fault: Literal["none", "invalid", "unavailable"] = "none"
     investigation_real_enabled: bool = False
     investigation_paid_background_enabled: bool = False
     investigation_openai_api_key: SecretStr = SecretStr("")
@@ -83,6 +88,18 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def secure_defaults(self):
+        if self.investigation_reasoning_guest_dir or self.investigation_reasoning_guest_cdhash or self.investigation_reasoning_guest_rehearsal:
+            import re
+            if (self.app_env != "test" or not self.investigation_controlled_local_enabled
+                    or not self.investigation_reasoning_guest_dir
+                    or not re.fullmatch("[0-9a-f]{40}", self.investigation_reasoning_guest_cdhash)
+                    or self.investigation_provider != "mock" or self.investigation_real_enabled
+                    or self.investigation_paid_background_enabled):
+                raise ValueError("Reasoning requires an explicitly enrolled synthetic qualification guest")
+        if self.investigation_controlled_guest_fault != "none" and not self.investigation_controlled_guest_dir:
+            raise ValueError("Controlled guest fault requires a guest qualification")
+        if self.investigation_controlled_guest_dir and not self.investigation_controlled_local_enabled:
+            raise ValueError("Guest report fixture requires controlled local reports")
         if self.investigation_controlled_local_enabled:
             from pathlib import Path
             if (self.app_env != "test" or self.investigation_provider != "mock"
