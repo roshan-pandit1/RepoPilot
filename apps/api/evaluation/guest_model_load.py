@@ -14,6 +14,7 @@ from threading import Thread
 import time
 
 from guest_ollama_metadata import MODEL, REGISTRY
+from guest_profile import SERVICE_GIB
 from guest_resource_checks import emit
 from guest_pressure_samples import phase
 
@@ -124,7 +125,7 @@ if __name__ == '__main__':
                 or 'repopilot.qualification=1' not in Path('/proc/cmdline').read_text().split()
                 or os.stat('/proc/self/ns/net').st_ino == os.stat('/proc/1/ns/net').st_ino
                 or not (group/'cgroup.procs').read_text().strip()
-                or (group/'memory.max').read_text().strip() != str(6 << 30)
+                or (group/'memory.max').read_text().strip() != str(SERVICE_GIB << 30)
                 or (group/'cpu.max').read_text().strip() != '300000 100000'
                 or (group/'pids.max').read_text().strip() != '128'
                 or (group/'memory.swap.max').read_text().strip() != '0'):

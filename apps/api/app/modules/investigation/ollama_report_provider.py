@@ -16,6 +16,7 @@ from threading import Lock
 
 import httpx
 
+from app.core.report_profiles import STANDARD, profile_for
 from app.modules.investigation.report_model import (
     MAX_MODEL_BYTES,
     ModelError,
@@ -30,11 +31,9 @@ from app.modules.patches.guarded_transport import GuardedPilotTransport
 from app.modules.patches.inference_ledger import BOUND_VERSIONS, LedgerError, canonical_identity
 
 PROVIDER = "ollama"
-MODEL = "qwen2.5-coder:7b"
-# Ollama's local tag digest is the pinned registry manifest. The underlying quantized
-# model blob is separately recorded so artifact identity is not conflated with tag identity.
-MODEL_MANIFEST_SHA256 = "dae161e27b0e90dd1856c8bb3209201fd6736d8eb66298e75ed87571486f4364"
-MODEL_BLOB_SHA256 = "60e05f2100071479f596b964f89f510f057ce397ea22f2833a0cfe029bfc2463"
+MODEL = STANDARD.model
+MODEL_MANIFEST_SHA256 = STANDARD.manifest
+MODEL_BLOB_SHA256 = STANDARD.weights
 ENDPOINT = "http://127.0.0.1:11434"
 MAX_INPUT_TOKENS = 4096
 MAX_OUTPUT_TOKENS = 1024
@@ -85,9 +84,9 @@ def _messages(request: ModelRequest) -> list[dict[str, str]]:
     return [{"role": "system", "content": SYSTEM_INSTRUCTION}, {"role": "user", "content": user}]
 
 
-def _payload(request: ModelRequest) -> tuple[bytes, int]:
+def _payload(request: ModelRequest, model: str = MODEL) -> tuple[bytes, int]:
     messages = _messages(request)
-    value = {"model": MODEL, "messages": messages, "format": {"type": "object"}, "stream": False,
+    value = {"model": profile_for(model).model, "messages": messages, "format": {"type": "object"}, "stream": False,
              "truncate": False, "shift": False, "keep_alive": 0,
              "options": {"num_ctx": MODEL_CONTEXT_TOKENS,
              "num_predict": MAX_OUTPUT_TOKENS, "temperature": 0, "seed": 0}}
@@ -99,7 +98,7 @@ def _payload(request: ModelRequest) -> tuple[bytes, int]:
 
 
 def fit_local_context(request: ModelRequest, *, input_budget: int = MAX_INPUT_TOKENS,
-                      output_reserve: int = MAX_OUTPUT_TOKENS) -> tuple[ModelRequest, int, tuple[str, ...]]:
+                      output_reserve: int = MAX_OUTPUT_TOKENS, model: str = MODEL) -> tuple[ModelRequest, int, tuple[str, ...]]:
     """Fit whole evidence ranges into a byte-upper-bound budget; never slice source excerpts."""
     if (type(request) is not ModelRequest or request.instructions != REPORT_INSTRUCTIONS
             or type(input_budget) is not int or not 256 <= input_budget <= MAX_INPUT_TOKENS
@@ -139,7 +138,7 @@ def fit_local_context(request: ModelRequest, *, input_budget: int = MAX_INPUT_TO
                             omitted_evidence_ids=tuple(dict.fromkeys(omitted)),
                             input_token_budget=input_budget, output_token_reserve=output_reserve)
         wrapped = ModelRequest(request.instructions, candidate)
-        return _payload(wrapped)[1]
+        return _payload(wrapped, model)[1]
 
     estimate = measure()
     # Trim lower-value context before evidence. Source ranges are retained whole and in rank order.
@@ -163,7 +162,7 @@ def fit_local_context(request: ModelRequest, *, input_budget: int = MAX_INPUT_TO
     # Include the estimate's own serialized metadata in the final budget calculation.
     for _ in range(3):
         candidate = replace(candidate, input_token_estimate=estimate)
-        revised = _payload(ModelRequest(request.instructions, candidate))[1]
+        revised = _payload(ModelRequest(request.instructions, candidate), model)[1]
         if revised == estimate:
             break
         estimate = revised
@@ -183,7 +182,7 @@ class OllamaInvestigationModel:
 
     @property
     def model(self) -> str:
-        return MODEL
+        return self._model
 
     @property
     def timeout_seconds(self) -> int:
@@ -202,11 +201,11 @@ class OllamaInvestigationModel:
         if (identity.get("version") not in {"pilot-report-inference-identity-v1", *BOUND_VERSIONS}
                 or identity.get("operation") != "investigation_report"
                 or identity.get("scope") != "synthetic_only"
-                or identity.get("model") != MODEL
-                or identity.get("model_sha256") != MODEL_MANIFEST_SHA256
+                or identity["model_sha256"] != profile_for(identity["model"]).manifest
                 or identity.get("request_bytes", 0) > 16_384
                 or identity.get("output_bytes", 0) > 65_536):
             raise ModelError("model_not_enabled")
+        self._model = identity["model"]
         self._transport = transport
         self._timeout = min(timeout_seconds, identity["timeout_seconds"])
         self._used = False
@@ -215,8 +214,8 @@ class OllamaInvestigationModel:
     def generate(self, request: ModelRequest, *, timeout_seconds: float) -> ModelResult:
         if type(timeout_seconds) not in (int, float) or not 0 < timeout_seconds <= self._timeout:
             raise ModelTimeout("model_timeout")
-        fitted, estimate, omitted = fit_local_context(request)
-        body, encoded_estimate = _payload(fitted)
+        fitted, estimate, omitted = fit_local_context(request, model=self.model)
+        body, encoded_estimate = _payload(fitted, self.model)
         if estimate != encoded_estimate or estimate > MAX_INPUT_TOKENS or len(body) > 64 * 1024:
             raise ModelError("context_limit")
         identity = self._transport.approved_identity
@@ -259,7 +258,7 @@ class OllamaInvestigationModel:
                                          timeout=timeout_config, trust_env=False,
                                          follow_redirects=False, limits=limits) as client:
                 for method, path, data in (("GET", "/api/status", None), ("GET", "/api/tags", None),
-                                           ("POST", "/api/show", {"model": MODEL})):
+                                           ("POST", "/api/show", {"model": self.model})):
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise TimeoutError
@@ -312,14 +311,13 @@ class OllamaInvestigationModel:
         except Exception:
             raise ModelUnavailable("model_unavailable") from None
 
-    @staticmethod
-    def _result(raw: bytes, request: ModelRequest, estimate: int,
+    def _result(self, raw: bytes, request: ModelRequest, estimate: int,
                 omitted: tuple[str, ...]) -> ModelResult:
         if len(raw) > MAX_RESPONSE_BYTES:
             raise ModelError("model_output_too_large")
         response = _json(raw)
         message = response.get("message")
-        if ("error" in response or response.get("model") != MODEL or response.get("done") is not True
+        if ("error" in response or response.get("model") != self.model or response.get("done") is not True
                 or response.get("done_reason") != "stop" or response.get("remote_host")
                 or response.get("remote_model") or not isinstance(message, dict)
                 or message.get("role") != "assistant" or not isinstance(message.get("content"), str)):
@@ -341,7 +339,8 @@ class OllamaInvestigationModel:
 
 def check_local_runtime(model_name: str, model_digest: str, *, transport: GuardedPilotTransport) -> bool:
     """Validate pinned configuration; live Ollama status/tags/show checks occur per request."""
-    if (type(transport) is not GuardedPilotTransport or model_name != MODEL
-            or model_digest != MODEL_MANIFEST_SHA256):
+    if (type(transport) is not GuardedPilotTransport or model_name != transport.approved_identity.get("model")
+            or model_digest != transport.approved_identity.get("model_sha256")
+            or model_digest != profile_for(model_name).manifest):
         raise ModelError("model_not_enabled")
     return True

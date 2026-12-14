@@ -498,6 +498,7 @@ test("local reports require bounded context metadata and display omissions", asy
   assert.equal(legacyController.state.report.report.provider, "ollama"); legacyController.dispose();
 
   const controlled = structuredClone(local);
+  controlled.report.model = "qwen2.5-coder:1.5b";
   controlled.report.context_metadata.execution_mode = "controlled";
   controlled.report.disclaimer = "Controlled synthetic test response; no model inference was performed.";
   const controlledController = new InvestigationController(repository, backend({ reportValue: controlled }).fetch, new FakeClock());

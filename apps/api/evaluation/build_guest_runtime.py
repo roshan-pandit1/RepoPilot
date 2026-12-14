@@ -10,7 +10,9 @@ HERE = Path(__file__).resolve().parent
 
 
 def build(target, media=None, relay=False, load_stage=None, worker_public_key="", rehearse_worker=False,
-          recovery_probe=None):
+          recovery_probe=None, lightweight=False):
+    if lightweight and not (recovery_probe or media):
+        raise ValueError("lightweight profile requires pinned media or a model-free probe")
     if recovery_probe and (recovery_probe not in ("clean", "pressure") or media or relay or load_stage or worker_public_key or rehearse_worker):
         raise ValueError("recovery probe requires a dedicated model-free guest")
     if worker_public_key and (not relay or load_stage or len(base64.b64decode(worker_public_key, validate=True)) != 32):
@@ -34,8 +36,15 @@ def build(target, media=None, relay=False, load_stage=None, worker_public_key=""
                 ' && /usr/bin/mount -t cgroup2 none /sys/fs/cgroup || /sbin/poweroff -ff']
     if recovery_probe:
         files = ['guest_cgroup.py', 'guest_pressure_samples.py']
-    for name in files:
-        encoded = base64.b64encode((HERE / name).read_bytes()).decode()
+    programs = {name: (HERE / name).read_bytes() for name in files}
+    programs['report_profiles.py'] = (HERE.parent / 'app/core/report_profiles.py').read_bytes()
+    selection = 'LIGHTWEIGHT' if lightweight else 'STANDARD'
+    programs['guest_profile.py'] = (f'from report_profiles import {selection} as PROFILE\n'
+                                    f'SERVICE_GIB = {3 if lightweight else 6}\n').encode()
+    if recovery_probe and lightweight:
+        programs['guest_resource_checks.py'] = (HERE / 'guest_resource_checks.py').read_bytes()
+    for name, content in programs.items():
+        encoded = base64.b64encode(content).decode()
         # Each console input line must fit the Linux terminal's canonical line limit.
         commands.append("base64 -d > /run/" + name + " <<'RP_FILE'")
         commands.extend(encoded[i:i+160] for i in range(0, len(encoded), 160))
@@ -52,7 +61,7 @@ def build(target, media=None, relay=False, load_stage=None, worker_public_key=""
             main = ('from guest_cgroup import initialize; initialize(); '
                     f'from guest_ollama_metadata import run; run(relay=True, reasoning={bool(worker_public_key) and not rehearse_worker})')
     elif recovery_probe:
-        main = 'from guest_pressure_samples import controlled_probe; controlled_probe()'
+        main = f'from guest_pressure_samples import controlled_probe; controlled_probe(lightweight={lightweight})'
     else:
         main = 'from guest_controlled_report import run; run()'
     commands.extend(["cd /run && /usr/bin/python3 -B -u - <<'RP_PROGRAM'", 'import traceback', 'try:',
@@ -64,12 +73,15 @@ def build(target, media=None, relay=False, load_stage=None, worker_public_key=""
     if metadata:
         with media.open('rb') as stream:
             digest = hashlib.file_digest(stream, 'sha256').hexdigest()
-        if digest != 'cfa09d13ffe249b2bbb3185d75fc51807b781cf28597e66a5a1a4904001d507e':
+        expected = ('109434801cea9d8bab720aefe82f5bec6b6660e8af2b5558cbc99ad681ae6503' if lightweight else
+                    'cfa09d13ffe249b2bbb3185d75fc51807b781cf28597e66a5a1a4904001d507e')
+        if digest != expected:
             raise ValueError('qualification requires the verified read-only media')
     generated = target / 'Bootstrap.swift'
     generated.write_text('let isMetadataBuild = ' + str(metadata).lower()
                          + '\nlet isLoadQualification = ' + str(bool(load_stage)).lower()
                          + '\nlet modelCapableBuild = ' + str(bool(worker_public_key) and not rehearse_worker).lower()
+                         + '\nlet lightweightProfile = ' + str(lightweight).lower()
                          + '\nlet genuineLoadBuild = ' + str(load_stage == 'load-only').lower()
                          + '\nlet recoveryProbe = ' + json.dumps(recovery_probe or '')
                          + '\nlet workerPublicKey = ' + json.dumps(worker_public_key)
@@ -96,6 +108,7 @@ if __name__ == '__main__':
     parser.add_argument('--rehearse-worker', action='store_true', help='sign the worker challenge but respond with a controlled chat fixture')
     parser.add_argument('--recovery-probe', choices=['clean', 'pressure'],
                         help='2 GiB offline controlled workload without model media or a relay')
+    parser.add_argument('--lightweight', action='store_true', help='enroll only the pinned publisher 1.5B media')
     args = parser.parse_args()
     build(args.target, args.metadata_media, args.daemon_relay, args.load_stage, args.worker_public_key, args.rehearse_worker,
-          args.recovery_probe)
+          args.recovery_probe, args.lightweight)

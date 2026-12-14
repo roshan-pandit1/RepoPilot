@@ -377,3 +377,18 @@ def test_changed_request_is_rejected_before_transport_call(tmp_path):
     with pytest.raises(ModelError, match="model_not_enabled"):
         OllamaInvestigationModel(guard).generate(type(original)(original.instructions, changed), timeout_seconds=10)
     assert not seen
+
+def test_lightweight_identity_cannot_reuse_legacy_approval_or_transport(tmp_path):
+    from app.core.report_profiles import LIGHTWEIGHT
+    from app.modules.patches.inference_ledger import LedgerError
+
+    guard, ledger, _, seen, _, _ = make_guard(tmp_path, request_for(), approved=False)
+    body, _ = _payload(fit_local_context(request_for(), model=LIGHTWEIGHT.model)[0], LIGHTWEIGHT.model)
+    identity = {**guard.approved_identity, "model": LIGHTWEIGHT.model, "model_sha256": LIGHTWEIGHT.manifest,
+                "request_sha256": sha256(body).hexdigest(), "request_bytes": len(body), "input_bytes": len(body)}
+    with pytest.raises(LedgerError, match="signed_lightweight_scope_required"):
+        ledger.prepare(identity)
+    with pytest.raises(LedgerError, match="signed_lightweight_scope_required"):
+        GuardedPilotTransport(ledger=ledger, identity=identity, frozen_request=body,
+                              resolve_current_identity=lambda: identity, inner=httpx.MockTransport(lambda _: None))
+    assert seen == []

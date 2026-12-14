@@ -14,8 +14,10 @@ import time
 
 from guest_cgroup import ServiceTree, initialize
 
-MODEL = 'qwen2.5-coder:7b'
-DIGEST = 'dae161e27b0e90dd1856c8bb3209201fd6736d8eb66298e75ed87571486f4364'
+from guest_profile import PROFILE
+
+MODEL = PROFILE.model
+DIGEST = PROFILE.manifest
 ROUTES = (('GET', '/api/status'), ('GET', '/api/tags'), ('POST', '/api/show'), ('POST', '/api/chat'))
 
 
@@ -57,7 +59,7 @@ def response(index, body, live_metadata=False):
     if index == 0:
         return {'cloud': {'disabled': True}}
     if index == 1:
-        return {'models': [{'name': MODEL, 'digest': DIGEST, 'size': 4683074048, 'details': {'format': 'gguf'}}]}
+        return {'models': [{'name': MODEL, 'digest': DIGEST, 'size': PROFILE.size, 'details': {'format': 'gguf'}}]}
     data = json.loads(body)
     if data.get('model') != MODEL:
         raise ValueError('unexpected model')

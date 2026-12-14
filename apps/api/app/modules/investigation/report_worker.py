@@ -241,8 +241,17 @@ def process_report(job_id: str, factory=None, github=None, model=None):
             from app.modules.investigation.controlled_report import worker_model
             from app.modules.investigation.ollama_report_provider import _payload, fit_local_context
             from app.modules.investigation.report_model import model_request
-            fitted, _, _ = fit_local_context(model_request(package))
-            frozen_request, _ = _payload(fitted)
+            from app.core.report_profiles import profile_for
+            if not isinstance(controlled_identity, dict):
+                raise ModelError('model_not_enabled')
+            try:
+                selected_profile = profile_for(controlled_identity.get('model', ''))
+            except ValueError:
+                raise ModelError('model_not_enabled') from None
+            if controlled_identity.get('model_sha256') != selected_profile.manifest:
+                raise ModelError('model_not_enabled')
+            fitted, _, _ = fit_local_context(model_request(package), model=selected_profile.model)
+            frozen_request, _ = _payload(fitted, selected_profile.model)
             model = worker_model(settings, factory, controlled_task, controlled_identity, frozen_request)
         try:
             if real_selected:

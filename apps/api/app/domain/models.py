@@ -742,7 +742,7 @@ class InvestigationReport(Base):
         UniqueConstraint("investigation_id", name="uq_report_investigation"),
         UniqueConstraint("report_job_id", name="uq_report_job"),
         CheckConstraint("(provider = 'mock' AND model = 'deterministic-v1') OR "
-                        "(provider = 'ollama' AND model = 'qwen2.5-coder:7b')",
+                        "(provider = 'ollama' AND model IN ('qwen2.5-coder:7b', 'qwen2.5-coder:1.5b'))",
                         name="ck_report_mock_provider"),
         CheckConstraint("(input_tokens IS NULL OR input_tokens >= 0) AND (output_tokens IS NULL OR output_tokens >= 0) AND (cost_microusd IS NULL OR cost_microusd >= 0)", name="ck_report_usage"),
     )

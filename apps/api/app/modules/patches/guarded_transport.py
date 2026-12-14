@@ -14,6 +14,7 @@ from typing import Callable
 
 import httpx
 
+from app.core.report_profiles import LIGHTWEIGHT
 from app.modules.patches.inference_ledger import BOUND_VERSIONS, REASONING_VERSION, LedgerError, canonical_identity
 
 
@@ -61,6 +62,8 @@ class GuardedPilotTransport(httpx.AsyncBaseTransport):
         self._ledger = ledger
         self._identity = identity
         self._identity_bytes = canonical_identity(identity)
+        if identity["model"] == LIGHTWEIGHT.model and identity["version"] != REASONING_VERSION:
+            raise LedgerError("signed_lightweight_scope_required")
         self._identity_sha256 = sha256(self._identity_bytes).hexdigest()
         self._frozen = frozen_request
         self._digest = sha256(frozen_request).hexdigest()
@@ -70,10 +73,21 @@ class GuardedPilotTransport(httpx.AsyncBaseTransport):
         self._preflight: set[str] = set()
         # Metadata revalidation and claim must not race on one transport.
         self._request_lock = asyncio.Lock()
+        self.validate_frozen_request(identity, frozen_request)
+        if identity.get("version") == REASONING_VERSION and type(inner) is httpx.MockTransport:
+            raise LedgerError("real_report_transport_not_enabled")
+        if identity.get("version") in BOUND_VERSIONS and type(inner) is not httpx.MockTransport:
+            from app.modules.investigation.guest_report_transport import GuestReportTransport
+            if type(inner) is not GuestReportTransport or inner.identity_digest != self._identity_sha256:
+                raise LedgerError("real_report_transport_not_enabled")
+
+    @staticmethod
+    def validate_frozen_request(identity: dict, frozen_request: bytes) -> None:
+        """Check the same request envelope and scope at preparation and execution."""
         payload = _json(frozen_request)
         options = payload.get("options")
         if (identity.get("endpoint") != "http://127.0.0.1:11434"
-                or identity.get("request_sha256") != self._digest
+                or identity.get("request_sha256") != sha256(frozen_request).hexdigest()
                 or type(identity.get("request_bytes")) is not int
                 or identity["request_bytes"] != len(frozen_request)
                 or payload.get("model") != identity["model"] or payload.get("stream") is not False
@@ -84,13 +98,7 @@ class GuardedPilotTransport(httpx.AsyncBaseTransport):
                 or not 1 <= options["num_predict"] <= 2048):
             raise LedgerError("invalid_transport_configuration")
         if identity.get("version") in {"pilot-report-inference-identity-v1", *BOUND_VERSIONS}:
-            self._validate_report_request(payload, identity)
-        if identity.get("version") == REASONING_VERSION and type(inner) is httpx.MockTransport:
-            raise LedgerError("real_report_transport_not_enabled")
-        if identity.get("version") in BOUND_VERSIONS and type(inner) is not httpx.MockTransport:
-            from app.modules.investigation.guest_report_transport import GuestReportTransport
-            if type(inner) is not GuestReportTransport or inner.identity_digest != self._identity_sha256:
-                raise LedgerError("real_report_transport_not_enabled")
+            GuardedPilotTransport._validate_report_request(payload, identity)
 
     @property
     def approved_identity(self) -> dict:

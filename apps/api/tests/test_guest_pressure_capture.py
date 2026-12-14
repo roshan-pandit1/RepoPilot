@@ -80,6 +80,20 @@ def test_launch_headroom_requires_all_three_conditions(monkeypatch, free, pressu
     assert gate.check() is passes
 
 
+@pytest.mark.parametrize(("free", "pressure", "swapouts", "passed"), [
+    (5 << 30, 1, 7, True), ((5 << 30) - 1, 1, 7, False),
+    (6 << 30, 2, 7, False), (6 << 30, 1, 8, False),
+])
+def test_lightweight_admission_has_its_own_reserve(monkeypatch, free, pressure, swapouts, passed):
+    import stage_b_headroom as gate
+
+    rows = iter([dict(monotonic_ns=0, free_bytes=5 << 30, pressure=1, swapouts=7),
+                 dict(monotonic_ns=60_000_000_000, free_bytes=free, pressure=pressure, swapouts=swapouts)])
+    monkeypatch.setattr(gate, "reading", lambda: next(rows))
+    monkeypatch.setattr(gate.time, "sleep", lambda _: None)
+    assert gate.check(lightweight=True) is passed
+
+
 def test_probe_cannot_attach_model_media(tmp_path):
     from build_guest_runtime import build
 

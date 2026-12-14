@@ -30,7 +30,7 @@ export type ReportContextMetadata = { version: "ollama-report-context-v1"; input
   execution_mode?: "controlled" | null };
 export type Report = { investigation_id: string; repository_id: string; issue_id: string; issue_number: number;
   snapshot_id: string; commit_sha: string; provider: "mock" | "openai" | "ollama";
-  model: "deterministic-v1" | "gpt-5.6-terra" | "qwen2.5-coder:7b"; status: "completed";
+  model: "deterministic-v1" | "gpt-5.6-terra" | "qwen2.5-coder:7b" | "qwen2.5-coder:1.5b"; status: "completed";
   summary: string; hypotheses: Hypothesis[]; missing_evidence: string[]; next_steps: string[]; warnings: string[];
   disclaimer: string; input_truncated: boolean; snapshot_partial: boolean;
   context_metadata: ReportContextMetadata | null; created_at: string };
@@ -186,7 +186,7 @@ function reportResponse(value: unknown, job: Job, context: IssueContext, evidenc
       r.issue_number !== context.number || r.snapshot_id !== job.snapshot_id || r.commit_sha !== job.commit_sha ||
       !((r.provider === "mock" && r.model === "deterministic-v1") ||
         (r.provider === "openai" && r.model === "gpt-5.6-terra") ||
-        (r.provider === "ollama" && r.model === "qwen2.5-coder:7b")) || r.status !== "completed" ||
+        (r.provider === "ollama" && (r.model === "qwen2.5-coder:7b" || r.model === "qwen2.5-coder:1.5b"))) || r.status !== "completed" ||
       !text(r.summary, 600) || !text(r.disclaimer, 300) || !text(r.created_at, 64) ||
       !Array.isArray(r.hypotheses) || r.hypotheses.length > 3 || !strings(r.missing_evidence, 4) ||
       !strings(r.next_steps, 4) || !strings(r.warnings, 4) || typeof r.input_truncated !== "boolean" ||

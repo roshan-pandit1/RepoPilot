@@ -18,6 +18,7 @@ import sqlite3
 import stat
 from uuid import UUID, uuid4
 
+from app.core.report_profiles import LIGHTWEIGHT, STANDARD
 from app.modules.patches.validation import safe_path
 
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
@@ -171,8 +172,8 @@ def _valid_report_scope(identity: dict) -> bool:
                 or issued.tzinfo is None or expires.tzinfo is None or issued > now
                 or not timedelta(seconds=1) <= expires - issued <= timedelta(minutes=15)
                 or expires <= now or identity["provider"] != "ollama"
-                or identity["model"] != "qwen2.5-coder:7b"
-                or identity["model_sha256"] != "dae161e27b0e90dd1856c8bb3209201fd6736d8eb66298e75ed87571486f4364"
+                or (identity["model"], identity["model_sha256"]) not in {
+                    (STANDARD.model, STANDARD.manifest), (LIGHTWEIGHT.model, LIGHTWEIGHT.manifest)}
                 or identity["timeout_seconds"] > 30 or identity["input_bytes"] > 16384
                 or identity["output_bytes"] > 65536
                 or identity["target_repository_name"] not in {"synthetic/report-fixture", "alice/public"}
@@ -313,6 +314,8 @@ class PilotLedger:
 
     def prepare(self, identity: dict) -> str:
         raw = canonical_identity(identity)
+        if identity["model"] == LIGHTWEIGHT.model and identity["version"] != REASONING_VERSION:
+            raise LedgerError("signed_lightweight_scope_required")
         key = sha256(raw).hexdigest()
         def operation(db):
             existing = db.execute("SELECT identity, state FROM approvals WHERE identity_hash=?", (key,)).fetchone()

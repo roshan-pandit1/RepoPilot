@@ -14,9 +14,12 @@ import time
 from guest_cgroup import ServiceTree
 from guest_resource_checks import emit
 
-MODEL = 'qwen2.5-coder:7b'
-REGISTRY = 'dae161e27b0e90dd1856c8bb3209201fd6736d8eb66298e75ed87571486f4364'
-LOCAL = '4aaba1ee422af93aad53ecbdfc8a159770cf254a9950b7a4304cf9ee3555ef31'
+from guest_profile import PROFILE, SERVICE_GIB
+
+MODEL = PROFILE.model
+REGISTRY = PROFILE.manifest
+LOCAL = PROFILE.local_manifest
+TAG_PATH = 'manifests/registry.ollama.ai/library/' + MODEL.replace(':', '/')
 BINARY = '645f7c676bac5d81332c43e5ef9d3acd792bc4391404582301c3f29eaf06c3ee'
 
 
@@ -79,7 +82,7 @@ def verify_blobs_and_serve():
     if os.geteuid() != 65534 or membership != '0::/ollamaservice':
         raise RuntimeError('enrolled service cgroup required')
     media = Path('/mnt/models')
-    raw = (media/'manifests/registry.ollama.ai/library/qwen2.5-coder/7b').read_bytes()
+    raw = (media/TAG_PATH).read_bytes()
     if hashlib.sha256(raw).hexdigest() != LOCAL:
         raise ValueError('retained manifest changed')
     manifest = json.loads(raw)
@@ -104,7 +107,7 @@ def run(*, relay=False, load_stage=None, reasoning=False):
     if load_stage not in (None, 'rehearsal', 'load-only') or (relay and load_stage) or (reasoning and not relay):
         raise ValueError('invalid guest operation')
     media = Path('/mnt')
-    tag = media / 'models/manifests/registry.ollama.ai/library/qwen2.5-coder/7b'
+    tag = media / 'models' / TAG_PATH
     with (media/'bin/ollama').open('rb') as binary:
         if hashlib.file_digest(binary, 'sha256').hexdigest() != BINARY:
             raise ValueError('incorrect daemon')
@@ -170,8 +173,8 @@ def run(*, relay=False, load_stage=None, reasoning=False):
                         '-m', 'owner', '--uid-owner', uid, '-j', 'ACCEPT'], check=True, timeout=2)
     subprocess.run([firewall, '-A', 'OUTPUT', '-p', 'tcp', '--dport', '11434', '-j', 'REJECT'],
                    check=True, timeout=2)
-    limits = dict(memory=(6 << 30) if relay or load_stage else (384 << 20), tasks=128 if relay or load_stage else 64,
-                  quota=300000 if relay or load_stage else 100000)
+    limits = dict(memory=(SERVICE_GIB << 30) if relay or load_stage or SERVICE_GIB == 3 else (384 << 20), tasks=128 if relay or load_stage or SERVICE_GIB == 3 else 64,
+                  quota=300000 if relay or load_stage or SERVICE_GIB == 3 else 100000)
     tree = ServiceTree('ollamaservice', **limits)
     sampler = None
     started = time.monotonic()
@@ -182,7 +185,7 @@ def run(*, relay=False, load_stage=None, reasoning=False):
         tree.start(['/usr/bin/python3', '-B', '/run/guest_ollama_metadata.py', 'verify-and-serve'], env={'HOME': str(home), 'TMPDIR': str(home),
                    'PATH': '/usr/bin:/bin', 'OLLAMA_MODELS': str(models), 'OLLAMA_NO_CLOUD': '1',
                    'OLLAMA_NOPRUNE': '1', 'OLLAMA_HOST': '127.0.0.1:11434', 'OLLAMA_NUM_PARALLEL': '1'},
-                   timeout=120 if load_stage else 30)
+                   timeout=120 if load_stage or SERVICE_GIB == 3 else 30)
         while True:
             try:
                 version = metadata(tree, '/api/version')['version']

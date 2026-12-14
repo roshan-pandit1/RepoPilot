@@ -102,7 +102,8 @@ def test_guest_metadata_rejects_unapproved_bodies_before_connecting(monkeypatch,
         response(index, body, live_metadata=True)
 
 
-def test_separate_reasoning_release_binds_build_mode_and_claim(client, factory, controlled_setup,
+@pytest.mark.parametrize("model", ["qwen2.5-coder:7b", "qwen2.5-coder:1.5b"])
+def test_separate_reasoning_release_binds_build_mode_and_claim(model, client, factory, controlled_setup,
                                                               github_auth, monkeypatch, tmp_path):
     from uuid import uuid4
 
@@ -113,6 +114,8 @@ def test_separate_reasoning_release_binds_build_mode_and_claim(client, factory, 
 
     parent, _, directory = controlled_setup
     cfg = get_settings()
+    from app.core.report_profiles import STANDARD, LIGHTWEIGHT, profile_for
+    monkeypatch.setattr(cfg, 'investigation_reasoning_model', model)
     endpoint = report_url(parent)
     body = {'action': 'prepare_reasoning', 'case_id': 'exact_function'}
     headers = csrf(client)
@@ -127,10 +130,17 @@ def test_separate_reasoning_release_binds_build_mode_and_claim(client, factory, 
     with factory() as db:
         scope = db.get(InvestigationControlledReportApproval, prepared['report_job_id']).identity
     assert scope['version'] == REASONING_VERSION
+    assert (scope['model'], scope['model_sha256']) == (model, profile_for(model).manifest)
     assert scope['supervisor_cdhash'] == 'a'*40 and scope['response_kind'] == 'controlled'
     release_body = {**body, 'action':'release_reasoning', 'request_sha256':prepared['request_sha256']}
     assert client.post(endpoint, headers=headers, json=release_body).status_code == 409
     approve(directory, prepared)
+    other = LIGHTWEIGHT if model == STANDARD.model else STANDARD
+    monkeypatch.setattr(cfg, 'investigation_reasoning_model', other.model)
+    assert client.post(endpoint, headers=headers, json=release_body).status_code == 409
+    monkeypatch.setattr(cfg, 'investigation_reasoning_model', model)
+    with pytest.raises(LedgerError):
+        PilotLedger(directory).prepare({**scope, 'model_sha256': other.manifest})
     assert release(client, parent, prepared).status_code == 409
     monkeypatch.setattr(cfg, 'investigation_reasoning_guest_rehearsal', False)
     assert client.post(endpoint, headers=headers, json=release_body).status_code == 409

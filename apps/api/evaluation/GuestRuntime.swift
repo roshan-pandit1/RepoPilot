@@ -55,7 +55,7 @@ func loadHeadroom() -> Bool {
             host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &count)
         }
     }
-    return result == KERN_SUCCESS && UInt64(stats.free_count) * UInt64(vm_kernel_page_size) >= 8 << 30
+    return result == KERN_SUCCESS && UInt64(stats.free_count) * UInt64(vm_kernel_page_size) >= UInt64(lightweightProfile ? 5 : 8) << 30
 }
 
 func exact(_ fd: Int32, size: Int) throws -> Data {
@@ -106,7 +106,7 @@ final class Runtime: NSObject, VZVirtualMachineDelegate {
         let loader = VZLinuxBootLoader(kernelURL: URL(fileURLWithPath: "/dev/fd/\(kernelFile.fileDescriptor)"))
         loader.commandLine = "console=hvc0 root=PARTUUID=dd9eb935-9519-4ce4-b336-06dcee35caf2 ro rootwait init=/bin/sh repopilot.qualification=1"
         config.bootLoader = loader
-        if isMetadataBuild && (useRelay || isLoadQualification) {
+        if lightweightProfile || (isMetadataBuild && (useRelay || isLoadQualification)) {
             var pressure: Int32 = 0
             var length = MemoryLayout<Int32>.size
             guard ProcessInfo.processInfo.physicalMemory >= 16 << 30,
@@ -114,7 +114,7 @@ final class Runtime: NSObject, VZVirtualMachineDelegate {
                   sysctlbyname("kern.memorystatus_vm_pressure_level", &pressure, &length, nil, 0) == 0,
                   pressure == 1 else { throw Failure.invalidArtifact }
             config.cpuCount = 4
-            config.memorySize = (isLoadQualification || modelCapableBuild ? 7 : 8) << 30
+            config.memorySize = (lightweightProfile ? 4 : (isLoadQualification || modelCapableBuild ? 7 : 8)) << 30
         } else {
             config.cpuCount = 2
             config.memorySize = 2 << 30
@@ -125,7 +125,13 @@ final class Runtime: NSObject, VZVirtualMachineDelegate {
             let media = URL(fileURLWithPath: args[3])
             disks.append(try pin(media, SHA256(), metadataMediaDigest))
         }
-        if genuineLoadBuild && !loadHeadroom() { throw Failure.invalidArtifact }
+        if genuineLoadBuild || lightweightProfile {
+            var pressure: Int32 = 0
+            var length = MemoryLayout<Int32>.size
+            guard loadHeadroom(),
+                  sysctlbyname("kern.memorystatus_vm_pressure_level", &pressure, &length, nil, 0) == 0,
+                  length == MemoryLayout<Int32>.size, pressure == 1 else { throw Failure.invalidArtifact }
+        }
         pins = [kernelFile] + disks
         for file in disks {
             let url = URL(fileURLWithPath: "/dev/fd/\(file.fileDescriptor)")
@@ -249,8 +255,8 @@ final class Runtime: NSObject, VZVirtualMachineDelegate {
             log("virtualization start callback")
             if case .failure(let error) = result { log("VM start failed: \(error.localizedDescription)"); exit(1) }
         }
-        if isLoadQualification || modelCapableBuild || !recoveryProbe.isEmpty { checkPressure() }
-        DispatchQueue.main.asyncAfter(deadline: .now() + (isLoadQualification ? 150 : 75)) { self.stopFailed(76, reason: "outer_deadline") }
+        if lightweightProfile || isLoadQualification || modelCapableBuild || !recoveryProbe.isEmpty { checkPressure() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + (lightweightProfile || isLoadQualification ? 150 : 75)) { self.stopFailed(76, reason: "outer_deadline") }
         RunLoop.main.run()
     }
 

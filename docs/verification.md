@@ -6200,3 +6200,7 @@ kernel result remains unexplained; authenticated report transport and
 model-capable isolation remain blocked. Focused counts, sandbox limitations,
 failed attempts and reproduction details are in
 [phase4a8-linux-guest-transport.md](phase4a8-linux-guest-transport.md).
+
+## Lightweight local report profile
+
+Publisher verification, the separate host admission threshold, synthetic fixture budgets and the pending guest qualification are recorded in [Lightweight local report qualification](lightweight-local-report.md).

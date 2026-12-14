@@ -73,6 +73,7 @@ class Settings(BaseSettings):
     # permits a connection to a model server or real provider.
     investigation_controlled_local_enabled: bool = False
     investigation_controlled_ledger_dir: str = ""
+    investigation_reasoning_model: Literal["qwen2.5-coder:7b", "qwen2.5-coder:1.5b"] = "qwen2.5-coder:7b"
     investigation_reasoning_guest_rehearsal: bool = False
     investigation_reasoning_guest_dir: str = ""
     investigation_reasoning_guest_cdhash: str = ""
@@ -88,7 +89,8 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def secure_defaults(self):
-        if self.investigation_reasoning_guest_dir or self.investigation_reasoning_guest_cdhash or self.investigation_reasoning_guest_rehearsal:
+        if (self.investigation_reasoning_guest_dir or self.investigation_reasoning_guest_cdhash
+                or self.investigation_reasoning_guest_rehearsal or self.investigation_reasoning_model != "qwen2.5-coder:7b"):
             import re
             if (self.app_env != "test" or not self.investigation_controlled_local_enabled
                     or not self.investigation_reasoning_guest_dir

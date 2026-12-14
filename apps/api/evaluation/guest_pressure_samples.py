@@ -2,6 +2,7 @@
 
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 import time
@@ -62,14 +63,25 @@ def phase(name):
     serial("RP_PHASE ", {"state": name, "guest_monotonic_ns": time.monotonic_ns()})
 
 
-def controlled_probe():
+def controlled_probe(*, lightweight=False):
     initialize()
-    tree = ServiceTree("ollamaservice", memory=64 << 20, tasks=8, quota=25000)
+    if lightweight:
+        from guest_resource_checks import check_cgroups
+        check_cgroups()
+        if len(Path("/proc/swaps").read_text().splitlines()) != 1:
+            raise RuntimeError("guest swap must be disabled")
+        tree = ServiceTree("ollamaservice", memory=3 << 30, tasks=128, quota=300000)
+        limits = {name: (tree.group / name).read_text().strip() for name in
+                  ("memory.max", "memory.swap.max", "cpu.max", "pids.max")}
+        print("RP_RESULT " + json.dumps({"check": "lightweight_limits", "cpu_count": os.cpu_count(),
+                                        "guest_swap_entries": 0, "limits": limits}), flush=True)
+    else:
+        tree = ServiceTree("ollamaservice", memory=64 << 20, tasks=8, quota=25000)
     sampler = start_sampler()
     try:
         tree.start(["/usr/bin/python3", "-Ic",
                     "import os,time; os.fork(); data=bytearray(12<<20); time.sleep(15)"],
-                   env={"PATH": "/usr/bin:/bin"}, timeout=10)
+                   env={"PATH": "/usr/bin:/bin"}, timeout=120 if lightweight else 10)
         for _ in range(12):
             tree.check()
             time.sleep(.25)

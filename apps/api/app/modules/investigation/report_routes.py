@@ -77,7 +77,7 @@ class ReportView(BaseModel):
     snapshot_id: str
     commit_sha: str
     provider: Literal['mock', 'openai', 'ollama']
-    model: Literal['deterministic-v1', 'gpt-5.6-terra', 'qwen2.5-coder:7b']
+    model: Literal['deterministic-v1', 'gpt-5.6-terra', 'qwen2.5-coder:7b', 'qwen2.5-coder:1.5b']
     status: Literal['completed']
     disclaimer: str
     summary: str
@@ -95,9 +95,9 @@ class ReportView(BaseModel):
 
     @model_validator(mode='after')
     def validate_provider_identity(self):
-        expected = {'mock': 'deterministic-v1', 'openai': 'gpt-5.6-terra',
-                    'ollama': 'qwen2.5-coder:7b'}
-        if expected[self.provider] != self.model:
+        expected = {'mock': ('deterministic-v1',), 'openai': ('gpt-5.6-terra',),
+                    'ollama': ('qwen2.5-coder:7b', 'qwen2.5-coder:1.5b')}
+        if self.model not in expected[self.provider]:
             raise ValueError('provider/model mismatch')
         if (self.provider == 'ollama') != (self.context_metadata is not None):
             raise ValueError('provider/context metadata mismatch')
@@ -159,7 +159,7 @@ async def bounded_report_body(request: Request) -> ControlledReportAction | None
     if isinstance(body, dict):
         provider, model = body.get('provider'), body.get('model')
         if ((isinstance(provider, str) and provider.strip().casefold() == 'ollama')
-                or (isinstance(model, str) and model.strip().casefold() == 'qwen2.5-coder:7b')):
+                or (isinstance(model, str) and model.strip().casefold() in {'qwen2.5-coder:7b', 'qwen2.5-coder:1.5b'})):
             raise HTTPException(422, 'Local provider selection is unavailable')
     # The original route ignored client provider metadata. Preserve that legacy
     # contract while strictly validating any request that asks for test controls.
@@ -330,7 +330,8 @@ def request_report(request: Request, repository_id: int = Path(gt=0, lt=2**63), 
                 if task is None:
                     if body.action not in ('prepare_operator', 'prepare_reasoning') or body.request_sha256 is not None:
                         raise HTTPException(409, 'Prepare the report before approval')
-                    local_identity, _ = scope(db, parent, snapshot, body.case_id, identity.tenant_id)
+                    local_identity, _ = scope(db, parent, snapshot, body.case_id, identity.tenant_id,
+                            model=settings.investigation_reasoning_model if reasoning else 'qwen2.5-coder:7b')
                     task = InvestigationReportJob(id=str(uuid4()), investigation_id=parent.id,
                         snapshot_id=snapshot.id, repository_id=repository_id, tenant_id=identity.tenant_id,
                         user_id=identity.user_id, session_hash=identity.session_hash,
@@ -353,7 +354,8 @@ def request_report(request: Request, repository_id: int = Path(gt=0, lt=2**63), 
                             or approval.user_id != identity.user_id or approval.session_hash != identity.session_hash
                             or approval.tenant_id != identity.tenant_id or approval.repository_id != repository_id
                             or approval.identity.get('version') != expected_version
-                            or (reasoning and (approval.identity.get('supervisor_cdhash') != reasoning_cdhash
+                            or (reasoning and (approval.identity.get('model') != settings.investigation_reasoning_model
+                                or approval.identity.get('supervisor_cdhash') != reasoning_cdhash
                                 or approval.identity.get('response_kind') != ('controlled' if rehearsal else 'ollama')))
                             or approval.identity.get('case_id') != body.case_id
                             or approval.request_sha256 != approval.identity.get('request_sha256')
@@ -367,7 +369,8 @@ def request_report(request: Request, repository_id: int = Path(gt=0, lt=2**63), 
                             raise HTTPException(409, 'Report confirmation changed')
                         if task.status == 'held':
                             # Rebuild exact evidence and request under the same current-access locks.
-                            refreshed, _ = scope(db, parent, snapshot, body.case_id, identity.tenant_id)
+                            refreshed, _ = scope(db, parent, snapshot, body.case_id, identity.tenant_id,
+                                model=settings.investigation_reasoning_model if reasoning else 'qwen2.5-coder:7b')
                             refreshed['issued_at'], refreshed['expires_at'] = bound['issued_at'], bound['expires_at']
                             refreshed = bind_operator_identity(refreshed, report_job_id=task.id,
                                 user_id=identity.user_id, session_hash=identity.session_hash, reasoning_cdhash=reasoning_cdhash, rehearsal=rehearsal)

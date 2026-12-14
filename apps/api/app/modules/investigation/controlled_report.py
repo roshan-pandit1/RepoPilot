@@ -7,6 +7,7 @@ from pathlib import Path
 
 import httpx
 
+from app.core.report_profiles import profile_for
 from app.domain.models import (AuthSession, CodeSnapshot, Installation, InstallationGuard, InvestigationControlledReportApproval,
     InvestigationEvidenceManifest, InvestigationJob, InvestigationReportJob, Membership, Repository, RepositoryGuard, now)
 from app.modules.auth.session import utc
@@ -30,7 +31,7 @@ def enabled(settings):
             and not settings.investigation_paid_background_enabled)
 
 
-def scope(db, parent, snapshot, case_id, tenant_id):
+def scope(db, parent, snapshot, case_id, tenant_id, *, model=MODEL):
     """Project verified evidence into the exact frozen, synthetic-only request."""
     if case_id not in CASES:
         raise ModelError("model_input_invalid")
@@ -41,8 +42,8 @@ def scope(db, parent, snapshot, case_id, tenant_id):
         context={"title": title, "body": body, "labels": [], "comments": [], "truncation": {}},
         snapshot_id=snapshot.id, commit_sha=snapshot.commit_sha, evidence=rows,
         repository_name=parent.source_repository_name)
-    fitted, _, _ = fit_local_context(model_request(package))
-    request, _ = _payload(fitted)
+    fitted, _, _ = fit_local_context(model_request(package), model=model)
+    request, _ = _payload(fitted, model)
     data = fitted.untrusted_data
     sources = [{"path": row.path, "byte_length": len(row.excerpt.encode()),
                 "sha256": sha256(row.excerpt.encode()).hexdigest()} for row in data.evidence]
@@ -59,7 +60,7 @@ def scope(db, parent, snapshot, case_id, tenant_id):
         "issue_id": parent.issue_id, "issue_number": parent.issue_number,
         "issue_body_sha256": sha256(body.encode()).hexdigest(), "commit_sha": snapshot.commit_sha,
         "investigation_id": parent.id, "snapshot_id": snapshot.id, "manifest_sha256": manifest.digest,
-        "evidence": evidence, "sources": sources, "model": MODEL, "model_sha256": MODEL_MANIFEST_SHA256,
+        "evidence": evidence, "sources": sources, "model": model, "model_sha256": profile_for(model).manifest,
         "endpoint": ENDPOINT, "timeout_seconds": 30, "input_bytes": len(request), "output_bytes": 65536,
         "request_sha256": sha256(request).hexdigest(), "request_bytes": len(request),
         "transport": {"cloud_disabled": True, "deny_nonloopback": True,
@@ -69,10 +70,7 @@ def scope(db, parent, snapshot, case_id, tenant_id):
         "expires_at": (issued + timedelta(minutes=10)).isoformat(), "max_requests": 1}
     try:
         canonical_identity(identity)
-        # Constructor checks the complete request against the frozen synthetic scope.
-        GuardedPilotTransport(ledger=None, identity=identity, frozen_request=request,
-                              resolve_current_identity=lambda: identity,
-                              inner=httpx.MockTransport(lambda _: httpx.Response(500)))
+        GuardedPilotTransport.validate_frozen_request(identity, request)
     except (LedgerError, ValueError):
         raise ModelError("model_input_invalid") from None
     return identity, request
@@ -151,7 +149,8 @@ def worker_model(settings, factory, task, identity, request):
                         or snapshot.inventory_coverage == "PARTIAL_INVENTORY"):
                     raise LedgerError("approval_invalid")
                 snapshot = readable_snapshot(db, parent)
-                rebuilt, _ = scope(db, parent, snapshot, identity["case_id"], task.tenant_id)
+                rebuilt, _ = scope(db, parent, snapshot, identity["case_id"], task.tenant_id,
+                                   model=settings.investigation_reasoning_model if identity["version"] == REASONING_VERSION else MODEL)
                 rebuilt["issued_at"], rebuilt["expires_at"] = identity["issued_at"], identity["expires_at"]
                 if identity["version"] in BOUND_VERSIONS:
                     from app.modules.investigation.operator_report_approval import bind_operator_identity
