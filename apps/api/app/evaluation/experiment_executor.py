@@ -28,6 +28,7 @@ from app.domain.models import (InvestigationExecutorApproval, InvestigationExper
 from app.evaluation.provider_harness import (CASE_ID, COMMIT, DATASET_HASH, EXPECTED_PATH,
     REPOSITORY, TREE, load_fixture, network_fence, require)
 from app.modules.auth.session import utc
+from app.modules.investigation.controlled_report import CASES as SYNTHETIC_REPORT_CASES
 from app.modules.ingestion.citations import github_citation
 from app.modules.investigation.openai_provider import MAX_REQUEST_BYTES, OpenAIInvestigationModel, build_responses_payload
 from app.modules.investigation.report_model import (EvidenceInput, InvestigationInput, ModelError, ModelRequest,
@@ -157,6 +158,55 @@ def disclosure(root, request, *, experiment_id, job_id):
     return payload, manifest
 
 
+SYNTHETIC_REPORT_REPOSITORY = 'synthetic/report-fixture'
+SYNTHETIC_REPORT_MANIFEST = 'b8fb78579d066973464c13044a7d97dac9d9a6b44bac6fd4ada0f1d4c0e17caf'
+SYNTHETIC_OUTPUT_LIMIT = 1024
+
+
+def synthetic_report_disclosure(root, request, *, experiment_id, job_id):
+    """Rebuild a frozen synthetic request before authorizing a controlled response."""
+    request = normalized(request)
+    data = request.untrusted_data
+    case_id = next((case for case, pair in SYNTHETIC_REPORT_CASES.items()
+                    if pair == (data.title, data.body)), None)
+    require(case_id is not None and all(canonical_id(value) for value in
+            (experiment_id, job_id, data.investigation_id, data.snapshot_id)), 'fixture_mismatch')
+    directory = Path(root) / 'apps/api/evaluation/fixtures/local-report-v1'
+    raw = (directory / 'manifest.json').read_bytes()
+    require(digest(raw) == SYNTHETIC_REPORT_MANIFEST, 'fixture_manifest_changed')
+    fixture = json.loads(raw)
+    commit = fixture['commit_identity']
+    files = {entry['path']: entry for entry in fixture['files']}
+    paths = fixture['cases'][case_id]['paths']
+    require([item.path for item in data.evidence] == paths and
+            len({item.chunk_id for item in data.evidence}) == len(paths), 'fixture_evidence_mismatch')
+    rows = []
+    for item in data.evidence:
+        entry = files[item.path]
+        source = (directory / item.path).read_bytes()
+        require(canonical_id(item.chunk_id) and digest(source) == entry['raw_sha256'], 'fixture_evidence_mismatch')
+        start, end = entry['start_line'], entry['end_line']
+        rows.append({'chunk_id': item.chunk_id, 'path': item.path, 'symbol': entry['symbol'],
+                     'start_line': start, 'end_line': end, 'source_text': source.decode('utf-8'),
+                     'citation': github_citation(SYNTHETIC_REPORT_REPOSITORY, commit, item.path, start, end)})
+    date = '2026-01-01T00:00:00+00:00'
+    expected = build_package(investigation_id=data.investigation_id, repository_id=902, issue_id=990,
+        issue_number=5, repository_name=SYNTHETIC_REPORT_REPOSITORY, snapshot_id=data.snapshot_id,
+        commit_sha=commit, evidence=rows, context={'title': data.title, 'body': data.body, 'state': 'open',
+                                                  'created_at': date, 'updated_at': date})
+    require(request == model_request(expected), 'fixture_mismatch')
+    payload = build_responses_payload(request, SYNTHETIC_OUTPUT_LIMIT)
+    wire = canonical(payload)
+    return payload, {'version': 'managed-synthetic-review-v1', 'fixture_id': case_id,
+        'dataset_sha256': SYNTHETIC_REPORT_MANIFEST, 'source_commit': commit,
+        'provider': 'openai', 'model': MODEL, 'max_output_tokens': SYNTHETIC_OUTPUT_LIMIT,
+        'experiment_id': experiment_id, 'report_job_id': job_id, 'investigation_id': data.investigation_id,
+        'snapshot_id': data.snapshot_id, 'request_bytes': len(wire), 'request_sha256': digest(wire),
+        'evidence': [{'chunk_id': item.chunk_id, 'path': item.path, 'start_line': item.start_line,
+                      'end_line': item.end_line, 'excerpt_sha256': digest(item.excerpt.encode())}
+                     for item in data.evidence]}
+
+
 def create_fake_approval(factory, *, experiment_id, job_id, manifest, expires_at):
     """Create a simulated test approval, never an actual paid approval."""
     require_fake_configuration()
@@ -166,6 +216,13 @@ def create_fake_approval(factory, *, experiment_id, job_id, manifest, expires_at
             or not re.fullmatch(r'[0-9a-f]{64}', manifest.get('request_sha256', ''))
             or utc(expires_at) <= now()):
         raise ModelError('approval_invalid')
+    case_id = manifest.get('fixture_id')
+    synthetic = case_id in SYNTHETIC_REPORT_CASES
+    if synthetic and (manifest.get('version') != 'managed-synthetic-review-v1'
+                      or manifest.get('dataset_sha256') != SYNTHETIC_REPORT_MANIFEST):
+        raise ModelError('approval_invalid')
+    commit = 'a' * 40 if synthetic else COMMIT
+    output_limit = SYNTHETIC_OUTPUT_LIMIT if synthetic else OUTPUT_LIMIT
     with factory.begin() as db:
         job = db.scalar(select(InvestigationReportJob).where(InvestigationReportJob.id == job_id).with_for_update())
         selection = db.get(InvestigationProviderSelection, job_id)
@@ -176,10 +233,10 @@ def create_fake_approval(factory, *, experiment_id, job_id, manifest, expires_at
                 or exp.tenant_id != job.tenant_id or not exp.enabled or exp.mode != 'simulated'
                 or exp.provider != 'openai' or exp.model != MODEL or exp.max_concurrent != 1
                 or exp.max_requests != 1 or exp.max_input_tokens != INPUT_WINDOW
-                or exp.max_output_tokens != OUTPUT_LIMIT or exp.budget_microusd > 10_000_000
+                or exp.max_output_tokens != output_limit or exp.budget_microusd > 10_000_000
                 or exp.investigation_budget_microusd > 6_000_000
                 or job.snapshot_id != manifest.get('snapshot_id')
-                or manifest.get('source_commit') != COMMIT or manifest.get('fixture_id') != CASE_ID
+                or manifest.get('source_commit') != commit or (not synthetic and case_id != CASE_ID)
                 or utc(expires_at) > utc(exp.expires_at)):
             raise ModelError('approval_invalid')
         if db.scalar(select(InvestigationExecutorApproval.id).where(or_(
@@ -187,7 +244,7 @@ def create_fake_approval(factory, *, experiment_id, job_id, manifest, expires_at
                 InvestigationExecutorApproval.experiment_id == experiment_id))):
             raise ModelError('approval_invalid')
         approval = InvestigationExecutorApproval(id=str(uuid4()), job_id=job_id, experiment_id=experiment_id,
-            tenant_id=job.tenant_id, snapshot_id=job.snapshot_id, source_commit=COMMIT, fixture_id=CASE_ID,
+            tenant_id=job.tenant_id, snapshot_id=job.snapshot_id, source_commit=commit, fixture_id=case_id,
             mode='simulated', provider='openai', model=MODEL, request_sha256=manifest['request_sha256'],
             manifest_sha256=digest(canonical(manifest)), state='ready', expires_at=expires_at)
         db.add(approval)
@@ -205,6 +262,7 @@ class _ApprovalBoundModel:
                 or not re.fullmatch(r'[0-9a-f]{64}', manifest_sha256)):
             raise ModelError('approval_invalid')
         self.root, self.experiment_id, self.job_id = Path(root), experiment_id, job_id
+        self._expected_fixture = (CASE_ID, COMMIT)
         self.approval_id, self.manifest_sha256 = approval_id, manifest_sha256
 
     def _generate_reserved(self, request, *, factory, job_id, lease, reservation_id):
@@ -216,11 +274,15 @@ class _ApprovalBoundModel:
             raise ModelError('approval_invalid')
         request = normalized(request)
         try:
-            generation, manifest = disclosure(self.root, request, experiment_id=self.experiment_id, job_id=job_id)
+            review = (synthetic_report_disclosure if self.mode == 'simulated'
+                      and request.untrusted_data.repository_name == SYNTHETIC_REPORT_REPOSITORY else disclosure)
+            generation, manifest = review(self.root, request, experiment_id=self.experiment_id, job_id=job_id)
         except (ValueError, OSError):
             raise ModelError('approval_invalid') from None
         if digest(canonical(manifest)) != self.manifest_sha256:
             raise ModelError('approval_invalid')
+        if self.mode == 'simulated':
+            self._expected_fixture = (manifest['fixture_id'], manifest['source_commit'])
         self._expected_request_sha256 = manifest['request_sha256']
         self._current_manifest, self._current_generation = manifest, generation
         return super()._generate_reserved(request, factory=factory, job_id=job_id, lease=lease,
@@ -246,7 +308,7 @@ class _ApprovalBoundModel:
             if (not approval or approval.state != 'ready' or utc(approval.expires_at) <= now()
                     or approval.job_id != job_id or approval.experiment_id != self.experiment_id
                     or approval.tenant_id != job.tenant_id or approval.snapshot_id != job.snapshot_id
-                    or approval.source_commit != COMMIT or approval.fixture_id != CASE_ID
+                    or (approval.fixture_id, approval.source_commit) != self._expected_fixture
                     or approval.mode != self.mode or approval.provider != 'openai' or approval.model != MODEL
                     or approval.request_sha256 != request_hash or request_hash != self._expected_request_sha256
                     or approval.manifest_sha256 != self.manifest_sha256

@@ -116,14 +116,19 @@ export function InvestigationReport({ envelope, repository }: { envelope: Report
     {safeError(envelope.error_code) && <p className="mt-2 text-xs text-muted">{safeError(envelope.error_code)}</p>}
   </section>;
   const report = envelope.report;
+  const managedUnverified = report.provider === "openai" &&
+    (report.managed_execution_mode ?? "unknown") === "unknown";
   return <section aria-label="Investigation report" className="rounded-xl border border-amber-400/30 bg-amber-950/30 p-4 sm:p-5">
     <p className="text-xs font-bold tracking-wide text-amber-200">{report.provider === "mock"
-      ? "MOCK REPORT — DEMONSTRATION ONLY" : report.context_metadata?.execution_mode === "controlled"
+      ? "MOCK REPORT — DEMONSTRATION ONLY" : report.managed_execution_mode === "simulated"
+        ? "CONTROLLED MANAGED-PROVIDER RESPONSE" : managedUnverified
+        ? "MANAGED REPORT — EXECUTION MODE UNVERIFIED" : report.context_metadata?.execution_mode === "controlled"
         ? "CONTROLLED TEST RESPONSE — NO MODEL INFERENCE" : report.provider === "ollama"
         ? "LOCAL MODEL REPORT — HUMAN REVIEW REQUIRED" : "MODEL-GENERATED REPORT — HUMAN REVIEW REQUIRED"}</p>
     <h3 className="mt-2 text-lg font-semibold">Investigation report</h3>
     <p className="mt-1 text-xs text-muted">{report.provider} · {report.model} · {date(report.created_at)}</p>
-    <p className="mt-3 text-sm text-body">{report.disclaimer}</p>
+    <p className="mt-3 text-sm text-body">{managedUnverified
+      ? "The execution mode for this historical report is unverified." : report.disclaimer}</p>
     {report.provider === "mock" && <p className="mt-2 text-sm text-amber-200">This deterministic demonstration does not establish real AI diagnosis quality.</p>}
     <h4 className="mt-5 text-sm font-semibold">Issue summary</h4><p className="mt-1 max-w-prose whitespace-pre-wrap text-sm text-body">{report.summary}</p>
     {!report.hypotheses.length && <p className="mt-4 rounded-lg bg-card/45 p-3 text-sm text-muted">No supported hypotheses were produced. More evidence is needed.</p>}

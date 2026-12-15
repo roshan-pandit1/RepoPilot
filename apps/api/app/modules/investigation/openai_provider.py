@@ -214,6 +214,8 @@ class OpenAIInvestigationModel:
         try:
             data = json.loads(chunks, object_pairs_hook=_unique_response_keys,
                               parse_constant=lambda _: (_ for _ in ()).throw(ValueError('invalid_number')))
+            if not isinstance(data, dict) or data.get('error') is not None:
+                return ModelResult('{')
             usage = data.get('usage', {})
             if not _valid_usage(usage):
                 return ModelResult('{')

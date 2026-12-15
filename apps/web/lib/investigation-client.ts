@@ -32,6 +32,7 @@ export type Report = { investigation_id: string; repository_id: string; issue_id
   snapshot_id: string; commit_sha: string; provider: "mock" | "openai" | "ollama";
   model: "deterministic-v1" | "gpt-5.6-terra" | "qwen2.5-coder:7b" | "qwen2.5-coder:1.5b"; status: "completed";
   summary: string; hypotheses: Hypothesis[]; missing_evidence: string[]; next_steps: string[]; warnings: string[];
+  managed_execution_mode?: "simulated" | "actual" | "unknown" | null;
   disclaimer: string; input_truncated: boolean; snapshot_partial: boolean;
   context_metadata: ReportContextMetadata | null; created_at: string };
 export type ReportEnvelope = { report_job_id: string; status: JobState | "held"; attempts: number;
@@ -193,6 +194,10 @@ function reportResponse(value: unknown, job: Job, context: IssueContext, evidenc
       typeof r.snapshot_partial !== "boolean") throw new Error("Invalid report response.");
   // Older report responses predate context metadata. Normalize that absence
   // for legacy providers while still requiring it for local model reports.
+  const managedMode = r.managed_execution_mode;
+  if (managedMode != null && (r.provider !== "openai" ||
+      !["simulated", "actual", "unknown"].includes(managedMode as string)))
+    throw new Error("Invalid report execution mode.");
   const metadata = r.context_metadata ?? null;
   if (metadata !== null && (!object(metadata) || metadata.version !== "ollama-report-context-v1" ||
       !(metadata.execution_mode === undefined || metadata.execution_mode === null || metadata.execution_mode === "controlled") ||
@@ -289,7 +294,7 @@ export class InvestigationController {
   private failed(error: unknown, epoch: number) {
     if (epoch !== this.epoch || this.disposed) return;
     const safe = new Set(["Invalid issue context response.", "Invalid investigation status response.", "Invalid evidence response.",
-      "Invalid report response.", "Invalid report context metadata.", "Invalid report citation.",
+      "Invalid report response.", "Invalid report execution mode.", "Invalid report context metadata.", "Invalid report citation.",
       "Invalid submission response.", "Invalid report submission response.", "Invalid controlled report preview.",
       "Approval is not available, expired, or the request changed. Reopen the investigation to check."]);
     const message = error instanceof RequestFailure ? error.message : error instanceof Error && error.name === "AbortError" ?

@@ -1,5 +1,7 @@
 # Verification record
 
+The [managed report experiment](managed-report-experiment.md) records the provider comparison, synthetic disclosure scope, spending limits and outstanding live execution gates.
+
 ## Phase 4A.3 local report preparation
 
 The isolated restored Ollama application, synthetic operator-approval

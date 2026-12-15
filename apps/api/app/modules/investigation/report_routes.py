@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.domain.models import (AuthSession, Installation, InstallationGuard, InvestigationControlledReportApproval, InvestigationExperiment, InvestigationJob,
                                InvestigationProviderSelection, InvestigationRealReport, InvestigationReport, InvestigationReportJob, InvestigationReportOutbox,
-                               Membership, Repository, RepositoryGuard, now)
+                               InvestigationUsageReservation, Membership, Repository, RepositoryGuard, now)
 from app.infra.database import get_db
 from app.modules.auth.session import Principal, principal, require_csrf, utc
 from app.modules.github.client import GitHubClient, get_github_client
@@ -90,6 +90,7 @@ class ReportView(BaseModel):
     input_tokens: int | None
     output_tokens: int | None
     cost_microusd: int | None
+    managed_execution_mode: Literal['simulated', 'actual', 'unknown'] | None = None
     context_metadata: ReportContextMetadata | None = None
     created_at: datetime
 
@@ -99,6 +100,8 @@ class ReportView(BaseModel):
                     'ollama': ('qwen2.5-coder:7b', 'qwen2.5-coder:1.5b')}
         if self.model not in expected[self.provider]:
             raise ValueError('provider/model mismatch')
+        if (self.provider == 'openai') != (self.managed_execution_mode is not None):
+            raise ValueError('provider/execution mode mismatch')
         if (self.provider == 'ollama') != (self.context_metadata is not None):
             raise ValueError('provider/context metadata mismatch')
         return self
@@ -496,13 +499,28 @@ def get_report(repository_id: int = Path(gt=0, lt=2**63), job_id: UUID = Path(),
             rendered = render_report_payload(report.payload, parent=parent, evidence=rows)
         except ModelError:
             raise HTTPException(409, 'Report is unavailable') from None
+        managed_mode = None
+        if report.provider == 'openai':
+            managed_mode = db.scalar(select(InvestigationUsageReservation.mode).where(
+                InvestigationUsageReservation.job_id == task.id, InvestigationUsageReservation.tenant_id == identity.tenant_id,
+                InvestigationUsageReservation.investigation_id == parent.id, InvestigationUsageReservation.snapshot_id == snapshot.id,
+                InvestigationUsageReservation.repository_id == repository_id, InvestigationUsageReservation.model == report.model,
+                InvestigationUsageReservation.state == 'known')) or 'unknown'
+        if managed_mode == 'simulated':
+            disclaimer = 'Controlled managed-provider test response. No model inference was performed.'
+        elif managed_mode == 'unknown':
+            disclaimer = 'The execution mode for this historical report is unverified.'
+        elif getattr(report, 'context_metadata', None) and report.context_metadata.get('execution_mode') == 'controlled':
+            disclaimer = 'Controlled synthetic test response; no model inference was performed.'
+        elif report.provider == 'mock':
+            disclaimer = 'Deterministic mock output; not AI reasoning or a diagnosis.'
+        else:
+            disclaimer = 'Model-generated possibilities require human review; they are not verified diagnoses.'
         result['report'] = {'investigation_id': parent.id, 'repository_id': str(repository_id),
             'issue_id': str(parent.issue_id), 'issue_number': parent.issue_number, 'snapshot_id': snapshot.id,
             'commit_sha': snapshot.commit_sha, 'provider': report.provider, 'model': report.model, 'status': 'completed',
-            'disclaimer': ('Controlled synthetic test response; no model inference was performed.'
-                           if getattr(report, 'context_metadata', None) and report.context_metadata.get('execution_mode') == 'controlled'
-                           else 'Deterministic mock output; not AI reasoning or a diagnosis.' if report.provider == 'mock'
-                           else 'Model-generated possibilities require human review; they are not verified diagnoses.'),
+            'managed_execution_mode': managed_mode,
+            'disclaimer': disclaimer,
             'input_truncated': report.input_truncated, 'snapshot_partial': bool(snapshot.skipped_count),
             'input_tokens': report.input_tokens,
             'output_tokens': report.output_tokens, 'cost_microusd': report.cost_microusd,

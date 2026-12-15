@@ -658,6 +658,7 @@ test("views escape untrusted issue and source text and show mock limitations", (
 test("real-provider reports retain grounding and are labeled for human review", async () => {
   const real = structuredClone(report);
   real.report.provider = "openai";
+  real.report.managed_execution_mode = "actual";
   real.report.model = "gpt-5.6-terra";
   real.report.disclaimer = "Model-generated possibilities require human review; they are not verified diagnoses.";
   const api = backend({ reportValue: real });
@@ -668,6 +669,19 @@ test("real-provider reports retain grounding and are labeled for human review", 
   assert.match(html, /MODEL-GENERATED REPORT — HUMAN REVIEW REQUIRED/);
   assert.doesNotMatch(html, /MOCK REPORT — DEMONSTRATION ONLY/);
   c.dispose();
+  for (const mode of ["simulated", "unknown", undefined, "invalid"]) {
+    const fixture = structuredClone(real);
+    fixture.report.managed_execution_mode = mode;
+    const reader = new InvestigationController(repository, backend({ reportValue: fixture }).fetch, new FakeClock());
+    await reader.loadIssue("5"); await reader.openJob(jobId);
+    if (mode === "invalid") assert.match(reader.state.error, /Invalid report execution mode/);
+    else {
+      const html = render(views.InvestigationReport, { envelope: reader.state.report, repository });
+      assert.match(html, mode === "simulated" ? /CONTROLLED MANAGED-PROVIDER RESPONSE/ : /EXECUTION MODE UNVERIFIED/);
+      assert.doesNotMatch(html, /MODEL-GENERATED REPORT/);
+    }
+    reader.dispose();
+  }
   const mismatch = structuredClone(real); mismatch.report.model = "deterministic-v1";
   const other = new InvestigationController(repository, backend({ reportValue: mismatch }).fetch, new FakeClock());
   await other.loadIssue("5"); await other.openJob(jobId);
