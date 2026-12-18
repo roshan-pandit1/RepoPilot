@@ -2,6 +2,19 @@
 
 The [managed report experiment](managed-report-experiment.md) records the provider comparison, synthetic disclosure scope, spending limits and outstanding live execution gates.
 
+## Managed inference qualification on schema 0028
+
+Controlled only. No external count, inference, project lookup or approval was made. See the [managed experiment contract](managed-report-experiment.md#current-qualification-boundary). Production settings and local inference controls stayed unchanged.
+
+- The final PostgreSQL 16 run used `python -m pytest -p evaluation.phase2d_targets -q --tb=short --show-capture=no -rs --durations=20` with private JUnit and cache paths, marked disposable databases, a private Redis socket and outbound network restrictions. It passed 1,988 of 2,044 collected tests, with 56 skips, zero failures and zero errors. The only warning was Alembic's existing legacy path separator fallback. Ruff and whitespace checks passed.
+- The 56 skips cover 13 optional P17 worker tests, 13 native sandbox tests, 20 separate database opt-ins, three explicitly isolated synthetic tests, three retrieval capture tests, two dedicated parser broker tests, one local model test and one trusted host report fixture. All 289 tests across the ten managed qualification files ran, including PostgreSQL schema, executor, count, pricing, ledger, deadlines and queue delivery.
+- Fresh and upgrade migrations to 0028 passed drift checks. The executor rejected revision 0013, a different target name, a missing state constraint and a same-name foreign key missing ownership columns. PostgreSQL count/send transactions also exercised the catalog check. No historical database participated.
+- The wire bodies for `exact_function`, `ambiguous` and `no_evidence` were 3,316, 3,821 and 2,708 bytes. All three digests matched their saved reviews. Their simulated counts do not verify billable input tokens. Each refused external count authorization with unverified terms and also with a test-only zero fee under the $0.10 cap. No external approval or reservation was created.
+- The authenticated API created one managed selection, job and outbox per controlled fixture. Redis and Celery delivered each report task twice with one provider invocation, one approval consumption and one durable report per success. The empty-evidence case abstained. A controlled HTTP 503 left the full 42,804-microdollar simulated reservation uncertain, with zero reports and no provider retry. No actual expense was incurred.
+- Eight socket tests exercised successful upload, interrupted upload, stalled TLS and headers, trickled, incomplete and oversized bodies and HTTP 503. The final full-duration loopback test sent one empty JSON object and received 147 trickled bytes before returning `model_billing_unknown` after 30.001534 seconds by the caller's monotonic clock. A late validation test prevented persistence. No remote cancellation or billing conclusion follows from cancellation.
+- The isolated WebKit success and error probes each read the persisted report status twice with HTTP 200 through Next.js and FastAPI. The successful report showed a controlled label, summary and pinned citation after refresh. The failure displayed the uncertain outcome after refresh. One concurrent success probe timed out locating the history control and passed on an isolated rerun. The cause remains unresolved. Unrelated readiness and PR-review endpoints returned 503 in this reduced fixture.
+- The first queue probe included an enrollment sync on the broker. The fixture now captures that unrelated publish separately. An oversized HTTP response also exposed unfinished async stream cleanup. The transport now closes nested iterators before shutting down the private event loop. The final HTTP tests treat those warnings as errors.
+
 ## Phase 4A.3 local report preparation
 
 The isolated restored Ollama application, synthetic operator-approval

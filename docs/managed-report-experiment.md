@@ -31,15 +31,40 @@ At the published uncached rate the three full token allowances cost $0.061440. C
 
 Record returned model, usage, reconciled charges, elapsed time, job attempts, response validation, commit and citation bindings, terminal state, report readback and browser reopening. Score uncertainty, unsupported claims and diagnostic usefulness separately from deterministic validation. The no-evidence case must return zero source hypotheses and identify missing information. Record reviewer provenance for qualitative judgments.
 
-## Qualification boundary
+## Current qualification boundary
 
-The simulated executor reconstructs each request from pinned fixture bytes and current job evidence. It permits exactly one controlled adapter send per simulated authorization. Report reads derive managed execution mode from the matched durable usage reservation. A report without a usable reservation remains readable with execution mode unknown. A contradictory provider error envelope retains an uncertain reservation and yields a failed job.
+The managed executor supports the three frozen cases in the table above. `managed-synthetic-review-v2` pins the fixture manifest, exact issue and file bytes, sanitized excerpts, snapshot, job, experiment, source commit, evidence IDs, wire request digest and model settings. The unique ordered path list selects the proposed fixture during review. Before generation the worker must also reproduce the exact approved issue and evidence bytes. Changing the input, output schema or reasoning configuration invalidates the hashes. Keep the earlier `signature_exact` exercise outside this experiment. Never reuse an earlier disclosure, simulated count or approval.
 
-Run `tests/test_managed_synthetic_reports.py`, `tests/test_experiment_executor.py`, `tests/test_provider_count_integration.py` and `tests/test_real_report_foundation.py` with the guarded disposable PostgreSQL runner. The managed fixture tests invoke the report worker function through the one-shot executor. Redis delivery and managed commercial availability require separate evidence.
+The count projection contains the model, instructions, input, strict text format, low reasoning effort and disabled truncation. The generation digest also covers the 1,024-token limit, default tier, 30-minute cache policy and `store=false`. Both sends disclose data. Each needs its own current, one-use authorization bound to the account, project, tenant, experiment, job and snapshot. Count approval precedes generation approval. Fake counts exercise the checks but cannot establish real token totals. Consult the [count endpoint](https://developers.openai.com/api/reference/resources/responses/subresources/input_tokens/methods/count) and [generation endpoint](https://developers.openai.com/api/reference/resources/responses/methods/create).
 
-Genuine execution is blocked. The legacy actual executor and count path are bound to a different fixture, and the generation send guard requires schema revision 0013. Qualify the three disclosures and the count-to-send transaction on the current 0028 schema with controlled responses before real use. Bind reviewed account pricing, count fees and exact input-token bounds to the same project and wire request. The full-window reservation alone exceeds the proposed spend cap. The adapter checks elapsed time while reading chunks and uses bounded I/O. Qualify the overall wall deadline across connection and body reads. Only after these checks pass should the operator request external count and generation approvals.
+### Schema and ownership
 
-## Controlled application results
+Migration 0013 introduced the independent external count ledger after 0012's simulated counter. The old equality check restricted execution to the last schema reviewed for that ledger. The current isolated executor still requires a dedicated loopback PostgreSQL target and a single exact head. It checks the connected database and revision 0028, required columns, named state checks, validated composite foreign keys with their ordered columns and targets, and one-use uniqueness. A future head needs review. These checks cover the accounting and approval contract, not arbitrary DDL tampering. Fresh migration and upgrade through 0013, 0026, 0027 and 0028 must also pass Alembic drift. No production migration or change to historical replay tools is required.
+
+### Cost and stopping rules
+
+The three-call ceiling is 100,000 microdollars. Treat the following as separate calculations.
+
+| Calculation | Per generation | Three generations |
+|---|---:|---:|
+| Published standard, uncached | $0.020480 | $0.061440 |
+| Published standard, all input charged as 30-minute cache writes | $0.022528 | $0.067584 |
+| Existing conservative rate policy, 4,096 input and 1,024 output tokens | $0.042804 | $0.128412 |
+| Required stress capacity with a hypothetical zero count fee | $0.051793 | $0.155379 |
+
+The [model card](https://developers.openai.com/api/docs/models/gpt-5.6-terra) sets the long-context threshold above 272,000 input tokens. RepoPilot retains long-context and regional allowances in its existing conservative rates. They do not predict the invoice for a short request. The guard adds the reviewed count-fee bound to each generation reservation, compounds two additional 10% stress allowances and rounds each job up. It rejects the batch before any external count, even with zero fees. This check calculates capacity. It does not reserve money across projects. The existing ledger locks the individual experiment and job, records the sent marker with approval consumption, and retains the full reservation when usage is uncertain. Neither a notification nor a [provider hard limit with enforcement delay](https://help.openai.com/en/articles/9186755-managing-projects-in-the-api-platform) guarantees the ceiling.
+
+Both real pricing checks remain closed. Before reconsidering live execution, verify project access, binding prices, count fees, the count-to-generation token bound, storage and retention terms, and the project's spending controls. Any narrower pricing policy needs separate review and tests. Enforce the total cap and serial stop-on-uncertainty across the three exact job identities before enabling live sends. Ordinary workers cannot initiate paid requests. External disclosure and generation would still require distinct approvals.
+
+### Qualification procedure
+
+Use disposable PostgreSQL and a dedicated private Redis instance. Run the managed synthetic, executor, count, schema, pricing, HTTP deadline and real-report foundation tests. For the queue tests set `REDIS_URL` to a fresh `redis+socket://` URL, `REPOPILOT_MANAGED_REDIS_SOCKET` to its absolute socket path and `REPOPILOT_MANAGED_REDIS_PID` to the server PID. The socket must belong to the test user under a private directory. Keep external egress denied and permit only the disposable database, Redis socket and loopback test ports. Omission of the dedicated socket skips the delivery tests.
+
+The authenticated report POST writes the selection, job and outbox together. Test fixtures supply a simulated server-side experiment, synthetic GitHub data and a controlled HTTP adapter. The fixture diverts the unrelated enrollment sync. The dispatcher publishes the report to Redis, a Celery solo worker consumes it, and deliberate duplicate delivery checks durable effects. The preceding investigation uses fixture retrieval. Count and generation responses are synthetic. The separate loopback HTTP tests exercise socket behavior without sending fixture data to a provider.
+
+One monotonic deadline applies to connection establishment, TLS, upload, response streaming and local acceptance. Individual I/O operations have a ten-second timeout. Late validation cannot publish a report. Closing a socket does not establish remote cancellation or a zero charge. Preserve an uncertain send without retry pending reconciliation.
+
+## Prior controlled application results
 
 All three cases exercised the authenticated report request, one-use simulated approval, worker execution logic, structured response checks and PostgreSQL report persistence. Each case produced one report and rejected a second use of the same approval. The insufficient-evidence case persisted an abstention. The worker received controlled provider responses through an in-process test transport. The experiment made zero commercial inference or count requests.
 

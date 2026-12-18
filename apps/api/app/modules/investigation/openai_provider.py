@@ -1,5 +1,7 @@
 """Responses API adapter. A paid call is only reachable through the durable ledger."""
+from contextlib import aclosing
 from dataclasses import asdict
+import asyncio
 import json
 import re
 import time
@@ -15,6 +17,9 @@ from app.core.index_logging import logger as event_logger
 ENDPOINT = 'https://api.openai.com/v1/responses'
 MAX_RESPONSE_BYTES = 64_000
 MAX_REQUEST_BYTES = 8_192
+REQUEST_DEADLINE_SECONDS = 30
+IO_TIMEOUT_SECONDS = 10
+REASONING_EFFORT = 'low'
 
 
 def canonical_payload_bytes(payload):
@@ -123,6 +128,7 @@ def build_responses_payload(request: ModelRequest, max_output_tokens: int) -> di
         'text': {'format': {'type': 'json_schema', 'name': 'investigation_report',
                             'strict': True, 'schema': strict_schema()}},
         'max_output_tokens': max_output_tokens,
+        'reasoning': {'effort': REASONING_EFFORT},
         'service_tier': 'default',
         'prompt_cache_options': {'ttl': '30m'},
         'store': False,
@@ -131,6 +137,58 @@ def build_responses_payload(request: ModelRequest, max_output_tokens: int) -> di
     if len(canonical_payload_bytes(payload)) > MAX_REQUEST_BYTES:
         raise ModelError('model_input_invalid')
     return payload
+
+
+async def _send_once_async(body, headers, endpoint, transport, deadline, max_bytes, report_job_id):
+    """One absolute deadline covers connect, TLS, upload, response and close."""
+    async with asyncio.timeout(deadline - time.monotonic()):
+        async with httpx.AsyncClient(transport=transport, timeout=httpx.Timeout(IO_TIMEOUT_SECONDS),
+                                     trust_env=False, follow_redirects=False) as client:
+            async with client.stream('POST', endpoint, headers=headers, content=body) as response:
+                if report_job_id is not None:
+                    _provider_event('model_http_response', report_job_id, status=response.status_code,
+                                    request_id=response.headers.get('x-request-id'))
+                if response.status_code != 200 or response.headers.get('Content-Encoding', 'identity') != 'identity':
+                    raise ModelError('model_billing_unknown')
+                # A controlled transport may have already buffered the body. For sockets,
+                # close the raw iterator inside the deadline even on a size violation.
+                if response.is_stream_consumed:
+                    if len(response.content) > max_bytes:
+                        raise ModelError('model_billing_unknown')
+                    return response.headers.get('x-request-id'), response.content
+                result = bytearray()
+                async with aclosing(response.aiter_raw()) as chunks:
+                    async for part in chunks:
+                        if len(result) + len(part) > max_bytes:
+                            raise ModelError('model_billing_unknown')
+                        result.extend(part)
+                return response.headers.get('x-request-id'), bytes(result)
+
+
+def _check_deadline(deadline):
+    if time.monotonic() >= deadline:
+        raise ModelError('model_billing_unknown')
+
+
+def send_once(body, headers, *, endpoint, transport=None, deadline, max_bytes, report_job_id=None):
+    """The Celery task is synchronous. Never wait for a stalled DNS thread on close."""
+    headers = {**headers, 'Accept-Encoding': 'identity'}
+    _check_deadline(deadline)
+    loop = asyncio.new_event_loop()
+    try:
+        result = loop.run_until_complete(_send_once_async(
+            body, headers, endpoint, transport, deadline, max_bytes, report_job_id))
+        _check_deadline(deadline)
+        return result
+    except (TimeoutError, httpx.HTTPError):
+        raise ModelError('model_billing_unknown') from None
+    finally:
+        # HTTPX wraps the raw stream in nested async generators. Finalize these
+        # before closing this private loop, without joining the DNS thread pool.
+        try:
+            loop.run_until_complete(loop.shutdown_asyncgens())
+        finally:
+            loop.close()
 
 
 class OpenAIInvestigationModel:
@@ -148,7 +206,7 @@ class OpenAIInvestigationModel:
     def _mark_sent(self, factory, job_id, lease, reservation_id, payload):
         return mark_sent(factory, job_id, lease, reservation_id)
 
-    def _generate_reserved(self, request: ModelRequest, *, factory, job_id, lease, reservation_id) -> ModelResult:
+    def _generate_reserved(self, request: ModelRequest, *, factory, job_id, lease, reservation_id, deadline=None) -> ModelResult:
         if self.provider != 'openai' or self.model != MODEL:
             raise ModelError('model_not_enabled')
         if type(request) is not ModelRequest or request.instructions != REPORT_INSTRUCTIONS:
@@ -191,26 +249,15 @@ class OpenAIInvestigationModel:
         if mode == 'actual':
             headers['OpenAI-Organization'], headers['OpenAI-Project'] = self._organization, self._project
         # The approved canonical bytes are the bytes sent; no serializer can change them later.
-        encoded_payload = canonical_payload_bytes(payload)
-        deadline = time.monotonic() + 30
         try:
-            with httpx.Client(transport=self._transport, timeout=httpx.Timeout(10.0),
-                              trust_env=False, follow_redirects=False) as client:
-                with client.stream('POST', ENDPOINT, headers=headers, content=encoded_payload) as response:
-                    _provider_event('model_http_response', job_id, status=response.status_code,
-                                    request_id=response.headers.get('x-request-id'))
-                    if response.status_code != 200:
-                        raise ModelError('model_billing_unknown')
-                    chunks = bytearray()
-                    for part in response.iter_bytes():
-                        if time.monotonic() > deadline:
-                            raise ModelError('model_billing_unknown')
-                        chunks.extend(part)
-                        if len(chunks) > MAX_RESPONSE_BYTES:
-                            raise ModelError('model_billing_unknown')
-        except httpx.HTTPError:
+            if deadline is None:
+                deadline = time.monotonic() + REQUEST_DEADLINE_SECONDS
+            _, chunks = send_once(canonical_payload_bytes(payload), headers, endpoint=ENDPOINT,
+                                  transport=self._transport, deadline=deadline, max_bytes=MAX_RESPONSE_BYTES,
+                                  report_job_id=job_id)
+        except ModelError:
             _provider_event('model_transport_failed', job_id)
-            raise ModelError('model_billing_unknown') from None
+            raise
         try:
             data = json.loads(chunks, object_pairs_hook=_unique_response_keys,
                               parse_constant=lambda _: (_ for _ in ()).throw(ValueError('invalid_number')))
@@ -256,20 +303,21 @@ class OpenAIInvestigationModel:
 
 def execute_budgeted_model(provider, package, factory, job_id, lease):
     request = model_request(package)
-    reservation_id, output_limit, _ = reserve(factory, job_id, lease)
+    reservation_id, _, _ = reserve(factory, job_id, lease)
+    deadline = time.monotonic() + REQUEST_DEADLINE_SECONDS
     try:
         result = provider._generate_reserved(request, factory=factory, job_id=job_id,
-                                             lease=lease, reservation_id=reservation_id)
+                                             lease=lease, reservation_id=reservation_id, deadline=deadline)
+        _check_deadline(deadline)
     except BaseException:
         finish(factory, reservation_id)
         raise
-    finish(factory, reservation_id, result.input_tokens, result.output_tokens)
-    if (type(result.input_tokens) is not int or not 0 <= result.input_tokens <= 1_050_000
-            or type(result.output_tokens) is not int or not 0 <= result.output_tokens <= output_limit):
+    if not finish(factory, reservation_id, result.input_tokens, result.output_tokens):
         raise ModelError('model_billing_unknown')
     if result.error_code:
         raise ModelError(result.error_code)
     draft = validate_draft(result, package)
     if not package.evidence and (draft['hypotheses'] or not draft['missing_evidence']):
         raise ModelError('model_evidence_invalid')
+    _check_deadline(deadline)
     return draft, result

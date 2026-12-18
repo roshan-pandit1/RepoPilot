@@ -24,13 +24,13 @@ from test_investigation_reports import report_url, request_report, setup_parent
 from test_report_model import package
 
 
-def add_experiment(factory, task, *, mode='simulated', budget=10_000_000, concurrent=1, request_limit=1, output_limit=2048):
+def add_experiment(factory, task, *, mode='simulated', budget=10_000_000, concurrent=1, request_limit=1, output_limit=2048, input_limit=INPUT_WINDOW):
     experiment_id = str(uuid4())
     with factory.begin() as db:
         job = db.get(InvestigationReportJob, task)
         db.add(InvestigationExperiment(id=experiment_id, tenant_id=job.tenant_id, enabled=True,
             mode=mode, provider='openai', model=MODEL, budget_microusd=budget,
-            investigation_budget_microusd=6_000_000, max_input_tokens=INPUT_WINDOW,
+            investigation_budget_microusd=6_000_000, max_input_tokens=input_limit,
             max_output_tokens=output_limit, max_concurrent=concurrent, max_requests=request_limit,
             pricing_checked_at=now(), expires_at=now() + timedelta(hours=1)))
         db.flush()
@@ -160,6 +160,24 @@ def test_simulated_report_accounted_and_grounded(client, factory, github_auth, m
     github_auth.include_repository = True
     client.cookies.clear()
     assert client.get(report_url(parent)).status_code == 401
+
+
+def test_report_usage_above_durable_input_bound_is_rejected_and_reserved(client, factory, github_auth, monkeypatch):
+    parent, snapshot, chunk = setup_parent(client, factory, github_auth, monkeypatch)
+    task = request_report(client, parent)
+    add_experiment(factory, task, input_limit=4096, output_limit=1024)
+    result = response(json.dumps(draft(chunk, snapshot)))
+    body = result.json()
+    body['usage']['input_tokens'] = 4097
+    result = httpx.Response(200, json=body)
+    model = OpenAIInvestigationModel('test-key', transport=httpx.MockTransport(lambda _: result))
+    process_report(task, factory, github_auth, model)
+    with factory() as db:
+        usage = db.scalar(select(InvestigationUsageReservation))
+        job = db.get(InvestigationReportJob, task)
+        assert usage.max_input_tokens == 4096 and usage.state == 'uncertain'
+        assert job.status == 'failed' and job.error_code == 'model_billing_unknown'
+        assert db.scalar(select(InvestigationRealReport)) is None
 
 
 def test_postgres_actual_mode_rejects_unapproved_injected_transport(client, factory, github_auth, monkeypatch):
@@ -588,3 +606,35 @@ def test_postgres_concurrent_reservation_cannot_overspend(limit, client, factory
     with factory() as db:
         rows = db.scalars(select(InvestigationUsageReservation)).all()
         assert len(rows) == 1 and rows[0].reserved_microusd <= budget
+
+
+def test_response_validation_cannot_publish_after_deadline(client, factory, github_auth, monkeypatch):
+    from app.modules.investigation import openai_provider
+
+    parent, snapshot, chunk = setup_parent(client, factory, github_auth, monkeypatch)
+    task = request_report(client, parent)
+    add_experiment(factory, task)
+    calls = []
+
+    def handle(request):
+        calls.append(request.url.path)
+        return response(json.dumps(draft(chunk, snapshot)))
+
+    validate = openai_provider.validate_draft
+
+    def slow_validation(*args):
+        result = validate(*args)
+        # Advance only the provider clock, after the known usage was reconciled.
+        from types import SimpleNamespace
+        monkeypatch.setattr(openai_provider, 'time', SimpleNamespace(monotonic=lambda: float('inf')))
+        return result
+
+    monkeypatch.setattr(openai_provider, 'validate_draft', slow_validation)
+    model = OpenAIInvestigationModel('test-key', transport=httpx.MockTransport(handle))
+    process_report(task, factory, github_auth, model)
+    process_report(task, factory, github_auth, model)
+    assert calls == ['/v1/responses']
+    with factory() as db:
+        assert db.get(InvestigationReportJob, task).status == 'failed'
+        assert db.scalar(select(InvestigationUsageReservation)).state == 'known'
+        assert db.scalar(select(InvestigationRealReport)) is None

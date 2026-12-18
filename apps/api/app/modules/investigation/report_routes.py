@@ -221,6 +221,18 @@ def lock_report_read_access(db, repository_id, identity, name):
         raise HTTPException(404, 'Repository not found')
 
 
+def _selected_experiment(db, settings, tenant_id):
+    """Only server configuration can select a managed experiment."""
+    if settings.investigation_provider != 'openai':
+        return None
+    if not real_provider_enabled(settings):
+        raise HTTPException(503, 'Real report generation is disabled')
+    exp = db.get(InvestigationExperiment, settings.investigation_experiment_id)
+    if not experiment_is_eligible(exp, tenant_id, actual=True):
+        raise HTTPException(503, 'Real report experiment is unavailable')
+    return exp
+
+
 @router.post('/{repository_id}/investigations/{job_id}/report', status_code=202)
 def request_report(request: Request, repository_id: int = Path(gt=0, lt=2**63), job_id: UUID = Path(),
                    identity: Principal = Depends(principal), body: ControlledReportAction | None = Depends(bounded_report_body),
@@ -418,12 +430,7 @@ def request_report(request: Request, repository_id: int = Path(gt=0, lt=2**63), 
         if not body.request_sha256 or not compare_digest(local_identity['request_sha256'], body.request_sha256):
             raise HTTPException(409, 'Controlled report confirmation changed')
     if not task:
-        if settings.investigation_provider == 'openai':
-            if not real_provider_enabled(settings):
-                raise HTTPException(503, 'Real report generation is disabled')
-            exp = db.get(InvestigationExperiment, settings.investigation_experiment_id)
-            if not experiment_is_eligible(exp, identity.tenant_id, actual=True):
-                raise HTTPException(503, 'Real report experiment is unavailable')
+        exp = _selected_experiment(db, settings, identity.tenant_id)
         task = InvestigationReportJob(id=str(uuid4()), investigation_id=parent.id, snapshot_id=snapshot.id,
             repository_id=repository_id, tenant_id=identity.tenant_id, user_id=identity.user_id,
             session_hash=identity.session_hash, controlled_selection=body is not None)
@@ -439,7 +446,7 @@ def request_report(request: Request, repository_id: int = Path(gt=0, lt=2**63), 
                 tenant_id=identity.tenant_id, user_id=identity.user_id, session_hash=identity.session_hash,
                 identity=local_identity, request_sha256=local_identity['request_sha256'],
                 expires_at=datetime.fromisoformat(local_identity['expires_at'])))
-        if settings.investigation_provider == 'openai':
+        if exp is not None:
             db.add(InvestigationProviderSelection(job_id=task.id, repository_id=repository_id,
                 tenant_id=identity.tenant_id, experiment_id=exp.id))
         db.add(InvestigationReportOutbox(job_id=task.id, repository_id=repository_id, tenant_id=identity.tenant_id))

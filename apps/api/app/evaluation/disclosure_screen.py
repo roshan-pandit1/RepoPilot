@@ -20,15 +20,43 @@ _PATTERNS = {
 
 def screen_exact(root, payload, manifest):
     """Screen an already reconstructed request; pattern matching is not a secrecy proof."""
-    from app.evaluation.experiment_executor import canonical, digest
+    from app.evaluation.experiment_executor import canonical, digest, frozen_fixture, is_frozen_review
+
+    if is_frozen_review(manifest):
+        # Only accept the reviewed bytes after independent reconstruction in read_private.
+        from app.evaluation.token_counting import count_projection
+        from app.modules.investigation.controlled_report import CASES
+        directory, fixture = frozen_fixture(root)
+        case = manifest['fixture_id']
+        paths = fixture['cases'][case]['paths']
+        raw = canonical(payload)
+        projection = count_projection(payload)
+        data = json.loads(payload['input'][0]['content'])
+        require(digest(raw) == manifest['request_sha256'] and payload['model'] == manifest['model']
+                and payload['max_output_tokens'] == manifest['max_output_tokens']
+                and (data['title'], data['body']) == CASES[case]
+                and not data['labels'] and not data['comments']
+                and [item['path'] for item in data['evidence']] == paths, 'screen_request_mismatch')
+        files = {item['path']: item for item in fixture['files']}
+        for item in data['evidence']:
+            entry = files[item['path']]
+            source = (directory / item['path']).read_bytes()
+            require(digest(source) == entry['raw_sha256']
+                    and digest(item['excerpt'].encode()) == entry['sanitized_sha256'], 'screen_hash_mismatch')
+            require(not any(re.search(pattern, source) for pattern in _PATTERNS.values()), 'screen_sensitive_pattern')
+        require(not any(re.search(pattern, raw) for pattern in _PATTERNS.values()), 'screen_sensitive_pattern')
+        return {'fixture_id': case, 'request_sha256': digest(raw), 'count_sha256': digest(canonical(projection)),
+                'manifest_sha256': digest(canonical(manifest)), 'evidence': manifest['evidence'],
+                'status': 'pattern_screen_passed; separate disclosure and billing approvals required'}
 
     _, case, source, _, file, _ = load_fixture(root)
     raw = canonical(payload)
     require(digest(raw) == manifest['request_sha256'] and digest(source) == manifest['source_sha256'],
             'screen_hash_mismatch')
-    require(set(payload) == {'model', 'instructions', 'input', 'text', 'max_output_tokens',
+    require(set(payload) == {'model', 'instructions', 'input', 'text', 'reasoning', 'max_output_tokens',
                              'service_tier', 'prompt_cache_options', 'store', 'truncation'}
             and payload['model'] == manifest['model'] and payload['service_tier'] == 'default'
+            and payload['reasoning'] == {'effort': 'low'}
             and payload['max_output_tokens'] == 2048 and payload['prompt_cache_options'] == {'ttl': '30m'}
             and payload['store'] is False and payload['truncation'] == 'disabled', 'screen_request_mismatch')
     data = json.loads(payload['input'][0]['content'])

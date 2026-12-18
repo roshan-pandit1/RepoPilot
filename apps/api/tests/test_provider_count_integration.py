@@ -570,10 +570,29 @@ def test_fake_counted_generation_rejects_foreign_report_citation(factory, github
     assert len(calls) == 1
 
 
+@pytest.fixture
+def execution_metadata(factory):
+    """Exercise the real send-time inspector on PostgreSQL metadata fixtures.
+
+    The migration suite separately runs actual Alembic upgrades and drift checks.
+    """
+    if factory.kw['bind'].dialect.name != 'postgresql':
+        yield
+        return
+    with factory.begin() as db:
+        db.connection().exec_driver_sql('CREATE TABLE alembic_version (version_num varchar(32) NOT NULL)')
+        db.connection().exec_driver_sql("INSERT INTO alembic_version VALUES ('0028')")
+    try:
+        yield
+    finally:
+        with factory.begin() as db:
+            db.connection().exec_driver_sql('DROP TABLE alembic_version')
+
+
 @pytest.mark.parametrize('case', ['success', 'timeout', 'malformed', 'foreign_citation',
                                   'count_timeout', 'count_malformed', 'count_with_generation_approval',
                                   'count_screen_rejected'])
-def test_postgres_synthetic_provider_count_and_generation_marker_are_atomic(client, factory, github_auth, monkeypatch, tmp_path, case):
+def test_postgres_synthetic_provider_count_and_generation_marker_are_atomic(client, factory, github_auth, monkeypatch, tmp_path, case, execution_metadata):
     """Actual-shaped fixture only: fake transport, fake terms, no live approval or provider result."""
     is_postgres = factory.kw['bind'].dialect.name == 'postgresql'
     import socket
@@ -581,7 +600,7 @@ def test_postgres_synthetic_provider_count_and_generation_marker_are_atomic(clie
     from threading import Barrier
 
     from pydantic import SecretStr
-    from sqlalchemy import text as sql_text
+    from app.evaluation import execution_schema
 
     from app.core.config import get_settings
     from app.evaluation import experiment_executor, token_counting
@@ -596,6 +615,8 @@ def test_postgres_synthetic_provider_count_and_generation_marker_are_atomic(clie
     if not is_postgres:
         # Exercise orchestration locally as well; only PostgreSQL exercises row locking.
         monkeypatch.setattr(factory.kw['bind'].dialect, 'name', 'postgresql')
+        # SQLite has no PostgreSQL catalog. Its checks cover orchestration only.
+        monkeypatch.setattr(execution_schema, 'require_execution_schema', lambda *_: None)
     timestamp = now()
     terms = VerifiedCountFee(policy='synthetic-test-only', bound_microusd=100_000,
         account_sha256=provider_identity('account', FAKE_ACCOUNT),
@@ -658,13 +679,14 @@ def test_postgres_synthetic_provider_count_and_generation_marker_are_atomic(clie
         if case == 'count_malformed':
             return httpx.Response(200, content=b'{')
         return httpx.Response(200, json={'object': 'response.input_tokens', 'input_tokens': 1200})
-    real_client = httpx.Client
+    real_client = httpx.AsyncClient
     def fake_client(*args, **kwargs):
+        assert kwargs.pop('transport', None) is None
         return real_client(*args, transport=httpx.MockTransport(fake_count), **kwargs)
     count_args = dict(count_id=count_id, job_id=item['job'], experiment_id=item['experiment'],
         tenant_id=tenant_id, account=FAKE_ACCOUNT, project=FAKE_PROJECT, snapshot_id=item['snapshot'])
     with network_fence(factory.kw['bind'].url.port), monkeypatch.context() as fake_http:
-        fake_http.setattr(token_counting.httpx, 'Client', fake_client)
+        fake_http.setattr(token_counting.httpx, 'AsyncClient', fake_client)
         if case == 'count_with_generation_approval':
             with pytest.raises(ModelError, match='count_approval_invalid'):
                 run_provider_count(factory, ROOT, **count_args)
@@ -710,10 +732,6 @@ def test_postgres_synthetic_provider_count_and_generation_marker_are_atomic(clie
     monkeypatch.setattr(settings, 'investigation_provider', 'openai')
     monkeypatch.setattr(settings, 'investigation_real_enabled', True)
     monkeypatch.setattr(settings, 'investigation_openai_api_key', SecretStr('synthetic-test-key'))
-    # Test-only replacements cannot bypass the production price or stress gates.
-    monkeypatch.setattr(experiment_executor, 'text', lambda query: sql_text(
-        "SELECT '0013'" if query == 'select version_num from alembic_version'
-        else 'SELECT NULL' if not is_postgres and query == 'select current_database()' else query))
     calls = []
     def fake_response(request):
         calls.append(request)

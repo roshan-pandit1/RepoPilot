@@ -20,6 +20,14 @@ def _exercise(url, env, *, fresh):
                               capture_output=True, text=True, check=True)
 
     if not fresh:
+        if env.get('ALEMBIC_VERSION_TABLE_SCHEMA'):
+            from app.evaluation.execution_schema import require_execution_schema
+            from app.modules.investigation.report_model import ModelError
+            alembic('upgrade', '0013')
+            probe = create_engine(url, hide_parameters=True)
+            with probe.connect() as db, pytest.raises(ModelError, match='approval_invalid'):
+                require_execution_schema(db, probe.url.database)
+            probe.dispose()
         alembic('upgrade', '0026')
         engine = create_engine(url, hide_parameters=True)
         with engine.begin() as db:
@@ -49,6 +57,9 @@ def _exercise(url, env, *, fresh):
     engine = create_engine(url, hide_parameters=True)
     with engine.begin() as db:
         assert db.execute(text('SELECT version_num FROM alembic_version')).scalar_one() == '0028'
+        if engine.dialect.name == 'postgresql':
+            from app.evaluation.execution_schema import require_execution_schema
+            require_execution_schema(db, engine.url.database)
         if not fresh:
             select_model = text("SELECT model FROM investigation_reports WHERE id='report'")
             assert db.execute(select_model).scalar_one() == 'qwen2.5-coder:7b'
