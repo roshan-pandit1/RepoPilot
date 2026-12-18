@@ -22,7 +22,7 @@ from app.modules.investigation.openai_provider import MAX_REQUEST_BYTES, REQUEST
 from app.modules.investigation.report_model import ModelError
 from app.modules.investigation.usage_ledger import (INPUT_WINDOW, MODEL, OUTPUT_LIMIT, PRICING_POLICY,
     VerifiedCountFee, _usage_totals, experiment_is_eligible, require_stress_capacity,
-    require_verified_count_pricing, require_synthetic_budget, upper_cost)
+    require_verified_count_pricing, upper_cost)
 
 COUNT_ENDPOINT = 'https://api.openai.com/v1/responses/input_tokens'
 FAKE_ACCOUNT = 'org_repopilot_fixture'
@@ -146,7 +146,7 @@ def _matches_scope(manifest, exp, allowance):
             and exp.max_input_tokens == INPUT_WINDOW and exp.max_output_tokens == OUTPUT_LIMIT)
 
 
-def _check_provider_identity(row, job, exp, generation, manifest, projection, account, project, snapshot_id, terms):
+def _check_provider_identity(row, job, exp, generation, manifest, projection, account, project, snapshot_id, terms, *, db=None):
     """Validate immutable authorization fields for a provider count."""
     if (not row or getattr(row, 'origin', None) != 'external'
             or row.job_id != job.id or row.experiment_id != exp.id
@@ -171,17 +171,22 @@ def _check_provider_identity(row, job, exp, generation, manifest, projection, ac
             or row.generation_sha256 != digest(canonical(generation))
             or row.count_sha256 != digest(canonical(projection))
             or row.manifest_sha256 != digest(canonical(manifest))
-            or row.binding_sha256 != digest(canonical(_provider_binding(row)))
+            or (not is_frozen_review(manifest) and row.binding_sha256 != digest(canonical(_provider_binding(row))))
             or row.consumed_at is not None or row.generation_approval_id is not None):
         raise ModelError('count_approval_invalid')
     if is_frozen_review(manifest):
-        require_synthetic_budget(row.fee_reserved_microusd)
+        from app.evaluation.managed_batch import lock_batch
+        if db is None:
+            raise ModelError('count_approval_invalid')
+        lock_batch(db, row)
     return row
 
 
-def _check_provider_binding(row, job, exp, generation, manifest, projection, account, project, snapshot_id, terms):
+def _check_provider_binding(row, job, exp, generation, manifest, projection, account, project, snapshot_id, terms, *, db=None):
     """Validate external-only provenance. This does not make a provider request."""
-    _check_provider_identity(row, job, exp, generation, manifest, projection, account, project, snapshot_id, terms)
+    _check_provider_identity(row, job, exp, generation, manifest, projection, account, project, snapshot_id, terms, db=db)
+    if is_frozen_review(manifest) and row.fee_state != 'known':
+        raise ModelError('count_billing_unknown')
     if (row.status != 'verified' or not row.created_at or not row.sent_at or not row.completed_at
             or utc(row.sent_at) < utc(row.created_at) or utc(row.completed_at) < utc(row.sent_at)
             or utc(row.completed_at) > now()
@@ -207,7 +212,7 @@ def validate_locked_provider_count(db, *, count_id, job, exp, generation, manife
             or db.get(InvestigationExecutorApproval, count_id) is not None):
         raise ModelError('count_approval_invalid')
     return _check_provider_binding(row, job, exp, generation, manifest, count_projection(generation),
-                                   account, project, snapshot_id, terms)
+                                   account, project, snapshot_id, terms, db=db)
 
 
 def record_provider_count_approval(factory, root, *, job_id, experiment_id, tenant_id, account, project,
@@ -255,8 +260,6 @@ def record_provider_count_approval(factory, root, *, job_id, experiment_id, tena
                 raise ModelError('count_approval_invalid')
             total, per_job, active, requests = _usage_totals(db, experiment_id, job.investigation_id)
             generation_bound = upper_cost(exp.max_input_tokens, exp.max_output_tokens)
-            if is_frozen_review(manifest):
-                require_synthetic_budget(terms.bound_microusd)
             combined = generation_bound + terms.bound_microusd
             require_stress_capacity(combined, exp.investigation_budget_microusd, exp.budget_microusd)
             if (total + combined > exp.budget_microusd or per_job + combined > exp.investigation_budget_microusd
@@ -272,7 +275,11 @@ def record_provider_count_approval(factory, root, *, job_id, experiment_id, tena
                 max_input_tokens=max_input_tokens, max_output_tokens=exp.max_output_tokens, status='pending',
                 fee_state='reserved', fee_reserved_microusd=terms.bound_microusd,
                 created_at=now(), expires_at=expires_at)
-            row.binding_sha256 = digest(canonical(_provider_binding(row)))
+            if is_frozen_review(manifest):
+                from app.evaluation.managed_batch import lock_batch
+                lock_batch(db, row, registering=True)
+            else:
+                row.binding_sha256 = digest(canonical(_provider_binding(row)))
             # Count authorization is distinct from a generation approval.
             exp.mode = 'actual'
             db.add(row)
@@ -342,7 +349,7 @@ def run_provider_count(factory, root, *, count_id, job_id, experiment_id, tenant
         projection = count_projection(generation)
         row = db.scalar(select(InvestigationProviderTokenCount).where(
             InvestigationProviderTokenCount.id == count_id).with_for_update())
-        _check_provider_identity(row, job, exp, generation, manifest, projection, account, project, snapshot_id, terms)
+        _check_provider_identity(row, job, exp, generation, manifest, projection, account, project, snapshot_id, terms, db=db)
         if (row.status != 'pending' or row.fee_state != 'reserved'
                 or db.get(InvestigationExecutorApproval, count_id) is not None
                 or db.scalar(select(InvestigationExecutorApproval.id).where(
@@ -385,7 +392,7 @@ def run_provider_count(factory, root, *, count_id, job_id, experiment_id, tenant
             row = db.scalar(select(InvestigationProviderTokenCount).where(
                 InvestigationProviderTokenCount.id == count_id).with_for_update())
             _check_provider_identity(row, job, exp, generation, manifest, count_projection(generation),
-                                     account, project, snapshot_id, _provider_fee_terms(account, project))
+                                     account, project, snapshot_id, _provider_fee_terms(account, project), db=db)
             if row.status != 'sent' or row.fee_state != 'reserved':
                 raise ModelError('count_approval_invalid')
             row.status, row.completed_at, row.input_tokens, row.fee_state = 'verified', now(), count, 'uncertain'

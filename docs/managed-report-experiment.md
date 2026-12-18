@@ -27,7 +27,7 @@ The wire payload also contains the shared instructions, strict schema, synthetic
 
 Use one foreground generation per case, serially, with zero retries, no tools and no fallback. Set caps of 4,096 verified input tokens and 1,024 output tokens including reasoning, plus the existing 8,192-byte request limit. Require a 30-second wall-clock deadline per send, ten-second I/O timeouts and approval expiry within 30 minutes. Stop on changed identity or bytes, uncertain billing, invalid output, refusal, timeout, revocation or cap violation. An uncertain send spends its one use. The ordinary worker remains in mock mode.
 
-At the published uncached rate the three full token allowances cost $0.061440. Charging the cache-write multiplier to every input token brings generation to $0.067584. Proposed maximum **$0.10 total** including all fees and any token-count calls. A count requires its own authorization and disclosure review, up to one per case, with zero retries. No count is implicit in a generation approval. The exact account charges and enforceable reservation bounds are unresolved.
+At the published uncached rate the three full token allowances cost $0.061440. Charging the cache-write multiplier to every input token brings generation to $0.067584. Current code ceiling **$0.10 total** including all fees and any token-count calls. A count requires its own authorization and disclosure review, up to one per case, with zero retries. No count is implicit in a generation approval. The exact account charges and enforceable reservation bounds are unresolved.
 
 Record returned model, usage, reconciled charges, elapsed time, job attempts, response validation, commit and citation bindings, terminal state, report readback and browser reopening. Score uncertainty, unsupported claims and diagnostic usefulness separately from deterministic validation. The no-evidence case must return zero source hypotheses and identify missing information. Record reviewer provenance for qualitative judgments.
 
@@ -43,7 +43,7 @@ Migration 0013 introduced the independent external count ledger after 0012's sim
 
 ### Cost and stopping rules
 
-The three-call ceiling is 100,000 microdollars. Treat the following as separate calculations.
+The current guard limits the three cases to 100,000 microdollars and grants no permission to spend. Treat the following as separate calculations.
 
 | Calculation | Per generation | Three generations |
 |---|---:|---:|
@@ -54,7 +54,31 @@ The three-call ceiling is 100,000 microdollars. Treat the following as separate 
 
 The [model card](https://developers.openai.com/api/docs/models/gpt-5.6-terra) sets the long-context threshold above 272,000 input tokens. RepoPilot retains long-context and regional allowances in its existing conservative rates. They do not predict the invoice for a short request. The guard adds the reviewed count-fee bound to each generation reservation, compounds two additional 10% stress allowances and rounds each job up. It rejects the batch before any external count, even with zero fees. This check calculates capacity. It does not reserve money across projects. The existing ledger locks the individual experiment and job, records the sent marker with approval consumption, and retains the full reservation when usage is uncertain. Neither a notification nor a [provider hard limit with enforcement delay](https://help.openai.com/en/articles/9186755-managing-projects-in-the-api-platform) guarantees the ceiling.
 
-Both real pricing checks remain closed. Before reconsidering live execution, verify project access, binding prices, count fees, the count-to-generation token bound, storage and retention terms, and the project's spending controls. Any narrower pricing policy needs separate review and tests. Enforce the total cap and serial stop-on-uncertainty across the three exact job identities before enabling live sends. Ordinary workers cannot initiate paid requests. External disclosure and generation would still require distinct approvals.
+Both real pricing checks remain closed. Before reconsidering live execution, verify project access, binding prices, count fees, the count-to-generation token bound, storage and retention terms, and the project's spending controls. Any narrower pricing policy needs separate review and tests. Ordinary workers cannot initiate paid requests. External disclosure and generation would still require distinct approvals.
+
+### Preliminary project review and proposed $0.20 ceiling
+
+Fill the [redacted project worksheet](managed-project-evidence.template.md) in a private location outside Git. No approved project, entitlement or billing record is on file. The [counting guide](https://developers.openai.com/api/docs/guides/token-counting) describes matching request inputs. It does not establish an account-specific fee. Verify the fee bound for the entire submitted body, including a count that returns more than 4,096 tokens. Do not use a local token estimate to price that count.
+
+Let `F` be a verified uniform upper bound in integer microdollars per count including any minimums, premiums and failure charges. Assuming the reviewed generation terms fit the existing 42,804-microdollar bound, capacity required is `3 × ceil((42,804 + F) × 121 / 100)`. This retains both stress allowances. Values below describe arithmetic scenarios only.
+
+| F per count | Per job after rounding | All three | Fits proposed total | Fits test job cap of $0.060000 |
+|---:|---:|---:|---|---|
+| $0.000000 | $0.051793 | $0.155379 | yes | yes |
+| $0.006782 | $0.060000 | $0.180000 | yes | yes |
+| $0.006783 | $0.060001 | $0.180003 | yes | no |
+| $0.012291 | $0.066665 | $0.199995 | yes | no |
+| $0.012292 | $0.066667 | $0.200001 | no | no |
+
+A $0.20 ceiling would require separate approval. Every lower cap still applies. The actual cost and maximum reservation remain unknown until all applicable terms are verified. Stop if any premium or uncertainty falls outside the reviewed bound.
+
+For the three frozen cases, the additional PostgreSQL check runs within the existing count and send transactions. A transaction-scoped advisory lock serializes registration in one dedicated database. Each external count row binds the ordered three-job roster, database, tenant, account and project hashes, price policy and count bound to the exact count, generation and review hashes. It holds the stressed cost of the entire slot for the batch lifetime, including after interruption. Individual generation reservations continue to account for the same generation at job level. Do not add them a second time or pool across databases. No worker holds the advisory lock across HTTP.
+
+1. Review fresh private bytes for `exact_function` first. Separate authorization is required for one POST to `https://api.openai.com/v1/responses/input_tokens`. Stop if the fee is uncertain or the count cannot bound generation input to 4,096 tokens.
+2. Only after independent fee confirmation and separate authorization may one POST to `https://api.openai.com/v1/responses` proceed. Keep strict JSON, low effort, no tools, no fallback, disabled truncation, 1,024 output tokens including reasoning, `store=false`, the 30-second deadline and zero retries.
+3. Stop for review of the persisted output, citations, browser reopening, actual usage and billing. A receipt digest ties that review to the job and report. The ledger's conservative usage calculation cannot establish the provider's invoice. Each later case needs its own explicit release covering all reviewed predecessor receipts. The only subsequent order is `ambiguous`, then `no_evidence`.
+
+No live release mechanism is active. Both pricing checks reject live operation, the independent $0.10 check still applies, and the reviewed release lookup returns no grant. A successful count alone leaves its fee uncertain. A trusted account match and documented fee reconciliation are required before execution. Never edit a row to assert payment or fabricate a receipt.
 
 ### Qualification procedure
 

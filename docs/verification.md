@@ -2,6 +2,14 @@
 
 The [managed report experiment](managed-report-experiment.md) records the provider comparison, synthetic disclosure scope, spending limits and outstanding live execution gates.
 
+## Offline managed batch qualification on schema 0028
+
+The [project worksheet](managed-project-evidence.template.md) and [budget analysis](managed-report-experiment.md#preliminary-project-review-and-proposed-020-ceiling) are preliminary. Project identity, access, prices, retention and count fees remain unverified. The $0.10 limit remains in force. No dashboard login, external count, inference or charge occurred.
+
+- Disposable PostgreSQL tests used three distinct application-created jobs on a shared synthetic snapshot. Private previews matched all three count projections, request hashes and excerpt hashes. Test identities have no authority outside the fixture.
+- The six batch tests cover rounding, the lower cap, approval expiry, ordering, scope changes, competing transactions, concurrent reuse, uncertainty and transaction rollback. The three-slot arithmetic test substitutes predecessor hashes within that test only. It neither issues approvals for real accounts nor demonstrates actual billing reconciliation. Live grants remain disabled.
+- Initial tests caught an incorrect rounding expectation and a missing database fixture argument. Both were corrected. The full suite on isolated PostgreSQL 16 and a private Redis socket ran with outbound traffic restricted to test targets. The same pytest command documented below passed 1,994 tests with 56 opt-in skips, zero failures, zero errors and the existing Alembic warning. The focused rerun passed all 295 tests across the eleven managed qualification files, including all four managed queue scenarios. Ruff and the staged whitespace check passed. These exercises used controlled responses only. No browser or account operation was performed in this run.
+
 ## Managed inference qualification on schema 0028
 
 Controlled only. No external count, inference, project lookup or approval was made. See the [managed experiment contract](managed-report-experiment.md#current-qualification-boundary). Production settings and local inference controls stayed unchanged.

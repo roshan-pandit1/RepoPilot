@@ -38,7 +38,7 @@ ROOT = Path(__file__).resolve().parents[3]
 FIXTURES = ROOT / 'apps/api/evaluation/fixtures/local-report-v1'
 
 
-def setup_case(case_id, client, factory, github, monkeypatch):
+def setup_case(case_id, client, factory, github, monkeypatch, *, shared=False):
     fixture = json.loads((FIXTURES / 'manifest.json').read_bytes())
     title, body = CASES[case_id]
     name, commit = SYNTHETIC_REPORT_REPOSITORY, fixture['commit_identity']
@@ -47,17 +47,31 @@ def setup_case(case_id, client, factory, github, monkeypatch):
     github.repositories = lambda *args: [{'id': 902, 'full_name': name, 'private': False}]
     github.issue = lambda *args: dict(issue)
     github.issue_comments = lambda *args: []
-    sign_in(client)
-    for route in ('/v1/installations/901/enroll', '/v1/installations/901/repositories/902/select'):
-        assert client.post(route, headers=csrf(client)).status_code == 200
+    reuse = shared and case_id != 'exact_function'
+    if not reuse:
+        sign_in(client)
+        for route in ('/v1/installations/901/enroll', '/v1/installations/901/repositories/902/select'):
+            assert client.post(route, headers=csrf(client)).status_code == 200
     candidates = []
     with factory.begin() as db:
         tenant = db.get(Repository, 902).tenant_id
-        snapshot = CodeSnapshot(id=str(uuid4()), tenant_id=tenant, repository_id=902, commit_sha=commit, published=True)
-        db.add(snapshot)
-        db.flush()
+        if reuse:
+            snapshot = db.scalars(select(CodeSnapshot).where(CodeSnapshot.repository_id == 902,
+                CodeSnapshot.tenant_id == tenant, CodeSnapshot.published.is_(True))).one()
+        else:
+            snapshot = CodeSnapshot(id=str(uuid4()), tenant_id=tenant, repository_id=902, commit_sha=commit, published=True)
+            db.add(snapshot)
+            db.flush()
+        paths = fixture['cases'][case_id]['paths']
         for entry in fixture['files']:
-            if entry['path'] not in fixture['cases'][case_id]['paths']:
+            if not shared and entry['path'] not in paths:
+                continue
+            if reuse:
+                if entry['path'] in paths:
+                    file = db.scalars(select(IndexedFile).where(IndexedFile.snapshot_id == snapshot.id,
+                        IndexedFile.path == entry['path'])).one()
+                    chunk = db.scalars(select(CodeChunk).where(CodeChunk.file_id == file.id)).one()
+                    candidates.append((chunk, file))
                 continue
             source = (FIXTURES / entry['path']).read_bytes()
             file = IndexedFile(id=str(uuid4()), snapshot_id=snapshot.id, repository_id=902, tenant_id=tenant,
@@ -67,7 +81,8 @@ def setup_case(case_id, client, factory, github, monkeypatch):
             chunk = CodeChunk(id=str(uuid4()), file_id=file.id, repository_id=902, tenant_id=tenant,
                 symbol=entry['symbol'], start_line=entry['start_line'], end_line=entry['end_line'], source_text=source.decode())
             db.add(chunk)
-            candidates.append((chunk, file))
+            if entry['path'] in paths:
+                candidates.append((chunk, file))
     def retrieve(_factory, *, queries, **kwargs):
         q = queries[0]
         return [Candidate(c.id, f.id, f.path, c.symbol, c.start_line, c.end_line, fingerprint_chunk(c, f),
