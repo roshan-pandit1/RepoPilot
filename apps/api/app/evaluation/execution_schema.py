@@ -3,8 +3,10 @@ from sqlalchemy import inspect, text
 
 from app.modules.investigation.report_model import ModelError
 
-QUALIFIED_EXECUTION_HEAD = '0028'
+QUALIFIED_EXECUTION_HEAD = '0029'
 _REQUIRED_TABLES = {
+    'investigation_experiments': {'ck_experiment_limits'},
+    'investigation_real_reports': {'ck_real_report_provider', 'fk_real_report_job_full_owner'},
     'investigation_provider_selections': {'fk_provider_selection_job', 'fk_provider_selection_experiment'},
     'investigation_executor_approvals': {'fk_executor_approval_selection', 'ck_executor_approval_state'},
     'investigation_provider_token_counts': {'fk_provider_count_selection', 'fk_provider_count_job_owner',
@@ -19,6 +21,7 @@ _EXPERIMENT = (('experiment_id', 'tenant_id'), 'investigation_experiments', ('id
 _JOB = (('job_id', 'investigation_id', 'snapshot_id', 'repository_id', 'tenant_id'),
         'investigation_report_jobs', ('id', 'investigation_id', 'snapshot_id', 'repository_id', 'tenant_id'))
 _FOREIGN_KEYS = {
+    'fk_real_report_job_full_owner': (('report_job_id', *_JOB[0][1:]), _JOB[1], _JOB[2]),
     'fk_provider_selection_job': (('job_id', 'repository_id', 'tenant_id'),
                                   'investigation_report_jobs', ('id', 'repository_id', 'tenant_id')),
     'fk_provider_selection_experiment': _EXPERIMENT,
@@ -36,6 +39,8 @@ _REQUIRED_UNIQUES = {
     'investigation_provider_token_counts': {('job_id',), ('experiment_id',)},
 }
 _REQUIRED_COLUMNS = {
+    'investigation_experiments': {'provider', 'model', 'mode', 'budget_microusd', 'investigation_budget_microusd'},
+    'investigation_real_reports': {'report_job_id', 'provider', 'model', 'cost_microusd', 'input_tokens', 'output_tokens'},
     'investigation_provider_selections': {'job_id', 'repository_id', 'tenant_id', 'experiment_id'},
     'investigation_executor_approvals': {'job_id', 'experiment_id', 'tenant_id', 'snapshot_id',
         'source_commit', 'fixture_id', 'mode', 'provider', 'model', 'request_sha256', 'manifest_sha256',

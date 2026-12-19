@@ -13,7 +13,8 @@ async function forward(request: NextRequest, context: Context, body?: string) {
 export async function GET(request: NextRequest, context: Context) { return forward(request, context); }
 export async function POST(request: NextRequest, context: Context) {
   if (!request.body) return forward(request, context);
-  if (!controlledReportEnabled()) return Response.json({ detail: "Not found" }, { status: 404 });
+  // Next can supply a readable stream even for a browser POST with zero bytes.
+  const controlsEnabled = controlledReportEnabled();
   try {
     const reader = request.body.getReader();
     const chunks: Uint8Array[] = [];
@@ -21,10 +22,16 @@ export async function POST(request: NextRequest, context: Context) {
     for (;;) {
       const item = await reader.read();
       if (item.done) break;
+      if (item.value.length && !controlsEnabled) {
+        await reader.cancel();
+        return Response.json({ detail: "Not found" }, { status: 404 });
+      }
       length += item.value.length;
       if (length > 512) { await reader.cancel(); return Response.json({ detail: "Invalid request" }, { status: 422 }); }
       chunks.push(item.value);
     }
+    if (length === 0 && !request.headers.has("content-type")) return forward(request, context);
+    if (!controlsEnabled) return Response.json({ detail: "Not found" }, { status: 404 });
     const bytes = new Uint8Array(length); let offset = 0;
     for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
     const data: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));

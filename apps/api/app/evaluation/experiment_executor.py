@@ -517,14 +517,15 @@ def read_private(directory, root, *, experiment_id, job_id):
     return payload, manifest
 
 
-def prepare_review(factory, root, *, experiment_id, job_id, session=None, expected_status='queued'):
+def prepare_review(factory, root, *, experiment_id, job_id, session=None, expected_status='queued', groq=False):
     """Read an isolated synthetic job and derive its exact prospective model request."""
     from app.core.config import get_settings
     from app.domain.models import AuthSession, CodeSnapshot, Installation, InvestigationJob, Membership
     from app.modules.github.issue_context import build_context
     from app.modules.investigation.reporting import evidence_inputs
     isolated_port(factory)
-    if expected_status not in ('queued', 'running') or expected_status == 'running' and session is None:
+    if (expected_status not in (('held', 'running') if groq else ('queued', 'running'))
+            or expected_status == 'running' and session is None):
         raise ModelError('approval_invalid')
     with nullcontext(session) if session is not None else factory() as db:
         job = db.get(InvestigationReportJob, job_id)
@@ -539,9 +540,9 @@ def prepare_review(factory, root, *, experiment_id, job_id, session=None, expect
         frozen = repo is not None and repo.full_name == SYNTHETIC_REPORT_REPOSITORY
         name = SYNTHETIC_REPORT_REPOSITORY if frozen else REPOSITORY
         commit = SYNTHETIC_COMMIT if frozen else COMMIT
-        if (not job or job.status != expected_status or not selection or selection.experiment_id != experiment_id
+        if (groq and not frozen or not job or job.status != expected_status or not selection or selection.experiment_id != experiment_id
                 or selection.tenant_id != job.tenant_id or selection.repository_id != job.repository_id
-                or not exp or not experiment_is_eligible(exp, job.tenant_id)
+                or not exp or not experiment_is_eligible(exp, job.tenant_id, groq=groq)
                 or exp.max_requests != 1 or exp.max_concurrent != 1 or exp.max_output_tokens != (SYNTHETIC_OUTPUT_LIMIT if frozen else OUTPUT_LIMIT)
                 or exp.max_input_tokens != (SYNTHETIC_INPUT_LIMIT if frozen else INPUT_WINDOW)
                 or exp.budget_microusd > 10_000_000 or exp.investigation_budget_microusd > 6_000_000
@@ -562,6 +563,13 @@ def prepare_review(factory, root, *, experiment_id, job_id, session=None, expect
                 or snapshot.tenant_id != job.tenant_id or snapshot.repository_id != job.repository_id):
             raise ModelError('approval_invalid')
         evidence = evidence_inputs(db, parent, snapshot)
+        if groq:
+            from app.domain.models import InvestigationEvidenceManifest
+            manifest = db.get(InvestigationEvidenceManifest, parent.id)
+            if not manifest:
+                raise ModelError('evidence_unavailable')
+            evidence_binding = dict(version=manifest.version, digest=manifest.digest,
+                                    fingerprints=[item['fingerprint'] for item in evidence])
         if frozen:
             # Each frozen scenario has a unique ordered set of evidence paths. The
             # worker must also match the actual issue text and every excerpt at send.
@@ -581,6 +589,10 @@ def prepare_review(factory, root, *, experiment_id, job_id, session=None, expect
         package = build_package(investigation_id=parent.id, repository_id=902, issue_id=990, issue_number=5,
             context=context, snapshot_id=snapshot.id, commit_sha=commit, evidence=evidence,
             repository_name=name)
+    if groq:
+        from app.modules.investigation.groq_provider import groq_disclosure
+        payload, review = groq_disclosure(root, model_request(package), experiment_id=experiment_id, job_id=job_id)
+        return payload, {**review, 'evidence_binding': evidence_binding}
     review = synthetic_report_disclosure if frozen else disclosure
     return review(root, model_request(package), experiment_id=experiment_id, job_id=job_id)
 

@@ -32,13 +32,17 @@ from test_auth_enrollment import csrf, github_auth as github_auth, sign_in
 from test_investigation_evidence import submit
 from test_investigation_reports import report_url
 from test_real_report_foundation import response
-from app.modules.investigation.usage_ledger import MODEL, experiment_is_eligible
+from app.modules.investigation.usage_ledger import GROQ_MODEL, MODEL, experiment_is_eligible
 
 ROOT = Path(__file__).resolve().parents[3]
 FIXTURES = ROOT / 'apps/api/evaluation/fixtures/local-report-v1'
 
 
-def setup_case(case_id, client, factory, github, monkeypatch, *, shared=False):
+def submit_report(client, parent):
+    return client.post(report_url(parent), headers=csrf(client))
+
+
+def setup_case(case_id, client, factory, github, monkeypatch, *, shared=False, groq=False):
     fixture = json.loads((FIXTURES / 'manifest.json').read_bytes())
     title, body = CASES[case_id]
     name, commit = SYNTHETIC_REPORT_REPOSITORY, fixture['commit_identity']
@@ -96,8 +100,8 @@ def setup_case(case_id, client, factory, github, monkeypatch, *, shared=False):
     experiment = str(uuid4())
     with factory.begin() as db:
         db.add(InvestigationExperiment(id=experiment, tenant_id=tenant, enabled=True,
-            mode='simulated', provider='openai', model=MODEL, budget_microusd=100_000,
-            investigation_budget_microusd=60_000, max_input_tokens=4096,
+            mode='simulated', provider='groq' if groq else 'openai', model=GROQ_MODEL if groq else MODEL,
+            budget_microusd=0 if groq else 100_000, investigation_budget_microusd=0 if groq else 60_000, max_input_tokens=4096,
             max_output_tokens=SYNTHETIC_OUTPUT_LIMIT, max_concurrent=1, max_requests=1,
             pricing_checked_at=now(), expires_at=now() + timedelta(minutes=20)))
 
@@ -106,10 +110,16 @@ def setup_case(case_id, client, factory, github, monkeypatch, *, shared=False):
         assert selected.mode == 'simulated' and experiment_is_eligible(selected, tenant_id)
         return selected
 
+    if groq:
+        monkeypatch.setattr(get_settings(), 'investigation_provider', 'groq')
+        monkeypatch.setattr(get_settings(), 'investigation_experiment_id', experiment)
     with monkeypatch.context() as scoped:
-        scoped.setattr('app.modules.investigation.report_routes._selected_experiment', controlled_selection)
-        result = client.post(report_url(parent), headers=csrf(client))
-        assert result.status_code == 202 and result.json()['provider'] == 'openai'
+        if not groq:
+            scoped.setattr('app.modules.investigation.report_routes._selected_experiment', controlled_selection)
+        result = submit_report(client, parent)
+        assert result.status_code == 202 and result.json()['provider'] == ('groq' if groq else 'openai')
+        if groq:
+            assert result.json()['status'] == 'held'
         job = result.json()['report_job_id']
         assert client.post(report_url(parent), headers=csrf(client)).json() == result.json()
     with factory() as db:
@@ -209,24 +219,9 @@ def reviewed_count(factory, ids, payload, manifest, tmp_path):
 @pytest.mark.parametrize('case_id', [*CASES, 'provider_error'])
 def test_managed_delivery(case_id, client, factory, github_auth, monkeypatch, tmp_path):
     """Opt-in dedicated Redis. Only inject dependencies at the real report task boundary."""
-    from celery.contrib.testing.worker import start_worker
-    from celery.signals import task_postrun
-    from redis import Redis
     from app.modules.investigation import report_worker
-    from app.workers.dispatcher import dispatch_once
-    from app.workers.tasks import celery, generate_mock_report
-
-    fixture = os.environ.get('REPOPILOT_MANAGED_REDIS_SOCKET')
-    if not fixture:
+    if not os.environ.get('REPOPILOT_MANAGED_REDIS_SOCKET'):
         pytest.skip('Managed queue qualification requires a private disposable Redis socket')
-    path = Path(fixture)
-    assert path.is_absolute() and path.is_socket() and path.stat().st_uid == os.getuid()
-    assert not path.parent.stat().st_mode & 0o077 and path.parent.stat().st_uid == os.getuid()
-    assert celery.conf.broker_url == 'redis+socket://' + fixture and not celery.conf.task_always_eager
-    assert factory.kw['bind'].dialect.name == 'postgresql'
-    redis = Redis(unix_socket_path=fixture, socket_timeout=2)
-    assert redis.info('server')['process_id'] == int(os.environ['REPOPILOT_MANAGED_REDIS_PID'])
-    assert redis.llen('celery') == 0
 
     fail = case_id == 'provider_error'
     parent, job, experiment, request = setup_case('exact_function' if fail else case_id, client,
@@ -244,30 +239,7 @@ def test_managed_delivery(case_id, client, factory, github_auth, monkeypatch, tm
     with factory() as db:
         assert db.get(InvestigationReportOutbox, job).status == 'pending'
         assert db.get(InvestigationExecutorApproval, approval).state == 'ready'
-    # Enrollment also schedules a repository sync. Only the report may reach this broker.
-    sync_jobs = []
-    dispatch_once(factory, publish_sync=sync_jobs.append)
-    assert len(sync_jobs) == 1
-    assert redis.llen('celery') == 1
-    message = json.loads(redis.lindex('celery', 0))
-    assert message['headers']['id'] == job and message['headers']['task'] == generate_mock_report.name
-    done = Event()
-
-    def observed(sender, task_id, state, **kwargs):
-        if sender.name == generate_mock_report.name and task_id == job:
-            receipts.append(state)
-            done.set()
-
-    task_postrun.connect(observed, weak=False)
-    try:
-        with start_worker(celery, pool='solo', concurrency=1, perform_ping_check=False, shutdown_timeout=10):
-            assert done.wait(12)
-            done.clear()
-            generate_mock_report.apply_async(args=[job], task_id=job, retry=False)
-            assert done.wait(12)
-    finally:
-        task_postrun.disconnect(observed)
-        redis.close()
+    deliver_twice(factory, job, receipts)
     assert receipts == ['SUCCESS', 'SUCCESS'] and calls == ['/v1/responses']
     with factory() as db:
         event = db.get(InvestigationReportOutbox, job)
@@ -323,3 +295,48 @@ def test_batch_denied_before_disclosing_even_with_zero_count_fee(case_id, client
         assert db.scalar(select(InvestigationProviderTokenCount)) is None
         assert db.scalar(select(InvestigationExecutorApproval)) is None
         assert db.scalar(select(InvestigationUsageReservation)) is None
+
+
+def deliver_twice(factory, job, receipts):
+    from celery.contrib.testing.worker import start_worker
+    from celery.signals import task_postrun
+    from redis import Redis
+    from app.workers.dispatcher import dispatch_once
+    from app.workers.tasks import celery, generate_mock_report
+
+    fixture = os.environ.get('REPOPILOT_MANAGED_REDIS_SOCKET')
+    if not fixture:
+        pytest.skip('Managed queue qualification requires a private disposable Redis socket')
+    path = Path(fixture)
+    assert path.is_absolute() and path.is_socket() and path.stat().st_uid == os.getuid()
+    assert not path.parent.stat().st_mode & 0o077 and path.parent.stat().st_uid == os.getuid()
+    assert celery.conf.broker_url == 'redis+socket://' + fixture and not celery.conf.task_always_eager
+    assert factory.kw['bind'].dialect.name == 'postgresql'
+    redis = Redis(unix_socket_path=fixture, socket_timeout=2)
+    assert redis.info('server')['process_id'] == int(os.environ['REPOPILOT_MANAGED_REDIS_PID'])
+    assert redis.llen('celery') == 0
+
+    # Enrollment also schedules a repository sync. Only the report may reach this broker.
+    sync_jobs = []
+    dispatch_once(factory, publish_sync=sync_jobs.append)
+    assert len(sync_jobs) == 1
+    assert redis.llen('celery') == 1
+    message = json.loads(redis.lindex('celery', 0))
+    assert message['headers']['id'] == job and message['headers']['task'] == generate_mock_report.name
+    done = Event()
+
+    def observed(sender, task_id, state, **kwargs):
+        if sender.name == generate_mock_report.name and task_id == job:
+            receipts.append(state)
+            done.set()
+
+    task_postrun.connect(observed, weak=False)
+    try:
+        with start_worker(celery, pool='solo', concurrency=1, perform_ping_check=False, shutdown_timeout=10):
+            assert done.wait(12)
+            done.clear()
+            generate_mock_report.apply_async(args=[job], task_id=job, retry=False)
+            assert done.wait(12)
+    finally:
+        task_postrun.disconnect(observed)
+        redis.close()

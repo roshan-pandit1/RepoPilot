@@ -2,6 +2,17 @@
 
 The [managed report experiment](managed-report-experiment.md) records the provider comparison, synthetic disclosure scope, spending limits and outstanding live execution gates.
 
+## Phase 4B controlled Groq reports on schema 0029
+
+See [the provider contract and worker instructions](groq-managed-reports.md). The experiment is restricted to the frozen synthetic fixtures. No external generation, account probe, paid capability or token-count request was authorized or exercised.
+
+- The Redis integration dispatched the report through the real outbox and a solo Celery test worker. The HTTP provider was controlled. Injecting a duplicate message produced a single send and at most one persisted report. All three fixture paths ran. Negative coverage includes revoked access, missing and expired approvals, changed evidence, invalid citations and a provider 429.
+- The macOS WebKit qualification used a standalone Next.js build and loopback FastAPI. Synthetic OAuth retained state, session and CSRF checks. The browser selected an existing synthetic investigation and submitted its report, observed the held state and reopened the controlled response with a commit-pinned citation after reload. A separate 429 run reopened the error without a report. The fixture supplied synthetic evidence and the operator released through the internal approval function. These tests cover the report workflow. The reduced fixture also returned 503 for readiness and PR review listing, so they cannot qualify those services.
+- The first browser POST failed with 404 because Next.js supplied a zero-byte request stream. A proxy regression now covers both the empty stream and the disabled command gate. A second regression caught the JSON Schema converter removing the required hypothesis title. The controlled response now has to match the declared property set.
+- Disposable PostgreSQL and SQLite exercised a fresh migration and an upgrade through 0028 to 0029 with Alembic drift checks. The PostgreSQL execution gate also rejects the old schema. No protected or historical data was used.
+- On Node 24.18.0, the locked offline installation, 135 web tests, TypeScript, ESLint and the production webpack build passed. Both final browser runs passed.
+- After a run ended without a final test report, a fresh run on isolated PostgreSQL 16.16 and a private Redis socket completed with 2,017 passed, 56 opt-in skips, zero errors or failures and one Alembic configuration deprecation warning. The skipped groups require separate recovery, constraint, retrieval, model, parser, trusted-host or sandbox fixtures. All Groq tests ran. Ruff and the staged whitespace check passed.
+
 ## Offline managed batch qualification on schema 0028
 
 The [project worksheet](managed-project-evidence.template.md) and [budget analysis](managed-report-experiment.md#preliminary-project-review-and-proposed-020-ceiling) are preliminary. Project identity, access, prices, retention and count fees remain unverified. The $0.10 limit remains in force. No dashboard login, external count, inference or charge occurred.

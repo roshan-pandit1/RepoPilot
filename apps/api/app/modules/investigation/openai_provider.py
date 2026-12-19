@@ -100,7 +100,10 @@ def strict_schema():
             return [clean(item) for item in node]
         if not isinstance(node, dict):
             return node
-        result = {key: clean(value) for key, value in node.items()
+        # In name maps, 'title' is a report field, not a schema annotation.
+        result = {key: ({name: clean(child) for name, child in value.items()}
+                        if key in {'properties', '$defs'} else clean(value))
+                  for key, value in node.items()
                   if key not in {'default', 'title', 'minLength', 'maxLength', 'pattern',
                                  'minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum',
                                  'minItems', 'maxItems'}}
@@ -303,7 +306,7 @@ class OpenAIInvestigationModel:
 
 def execute_budgeted_model(provider, package, factory, job_id, lease):
     request = model_request(package)
-    reservation_id, _, _ = reserve(factory, job_id, lease)
+    reservation_id, _, _ = reserve(factory, job_id, lease, groq=provider.provider == 'groq')
     deadline = time.monotonic() + REQUEST_DEADLINE_SECONDS
     try:
         result = provider._generate_reserved(request, factory=factory, job_id=job_id,

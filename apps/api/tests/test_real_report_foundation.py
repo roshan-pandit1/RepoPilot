@@ -13,7 +13,7 @@ from app.core.config import get_settings
 from app.domain.models import (Installation, InvestigationExperiment, InvestigationJob, InvestigationProviderSelection,
     InvestigationRealReport, InvestigationReport, InvestigationReportJob, InvestigationUsageReservation, Tenant, now)
 from app.modules.investigation.openai_provider import OpenAIInvestigationModel, _valid_usage, strict_schema
-from app.modules.investigation.report_model import ModelError, model_request
+from app.modules.investigation.report_model import Draft, ModelError, model_request
 from app.modules.investigation.reporting_config import real_executor_enabled, real_provider_enabled
 from app.modules.investigation.report_worker import process_report
 from app.modules.investigation.usage_ledger import INPUT_WINDOW, MODEL, finish, mark_sent, reserve, upper_cost
@@ -95,6 +95,11 @@ def test_unbudgeted_adapter_cannot_call_network(factory):
 
 def test_strict_schema_requires_all_fields_and_forbids_extra():
     schema = strict_schema()
+    original = Draft.model_json_schema()
+    assert set(schema['properties']) == set(original['properties'])
+    for name, definition in original['$defs'].items():
+        assert set(schema['$defs'][name]['properties']) == set(definition['properties'])
+    assert schema['$defs']['HypothesisDraft']['properties']['title'] == {'type': 'string'}
     for obj in [schema, *schema['$defs'].values()]:
         if obj.get('type') == 'object':
             assert obj['additionalProperties'] is False

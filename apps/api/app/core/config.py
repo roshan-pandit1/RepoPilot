@@ -68,7 +68,7 @@ class Settings(BaseSettings):
     embedding_local_tokenizer_revision: str = ""
     embedding_local_model_sha256: str = ""
     embedding_local_tokenizer_sha256: str = ""
-    investigation_provider: Literal["mock", "openai"] = "mock"
+    investigation_provider: Literal["mock", "openai", "groq"] = "mock"
     # A controlled, in-process HTTP fixture for qualification only. It never
     # permits a connection to a model server or real provider.
     investigation_controlled_local_enabled: bool = False
@@ -89,6 +89,11 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def secure_defaults(self):
+        if self.investigation_provider == "groq" and (
+                self.app_env != "test" or self.investigation_paid_background_enabled
+                or self.investigation_count_external_enabled or self.embedding_allow_paid
+                or not self.investigation_experiment_id):
+            raise ValueError("Groq requires a dedicated free-only synthetic experiment")
         if (self.investigation_reasoning_guest_dir or self.investigation_reasoning_guest_cdhash
                 or self.investigation_reasoning_guest_rehearsal or self.investigation_reasoning_model != "qwen2.5-coder:7b"):
             import re

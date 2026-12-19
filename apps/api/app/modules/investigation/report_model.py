@@ -17,7 +17,7 @@ MAX_TEXT_BYTES = 10_000
 MAX_EVIDENCE = 8
 MAX_HYPOTHESES = 3
 _ID = r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-_SENSITIVE = re.compile(r"(?i)(secret|token|password|credential|private.?key|api.?key|authorization|bearer|cookie|os\.environ|os\.getenv|getenv|\$[A-Z_][A-Z_0-9]*|-----BEGIN|github_pat_|\bgh[pousr]_|\bAKIA[0-9A-Z]{16}|\bsk-(?:proj-)?|https?://|www\.)")
+_SENSITIVE = re.compile(r"(?i)(secret|token|password|credential|private.?key|api.?key|authorization|bearer|cookie|os\.environ|os\.getenv|getenv|\$[A-Z_][A-Z_0-9]*|-----BEGIN|github_pat_|\bgsk_|\bgh[pousr]_|\bAKIA[0-9A-Z]{16}|\bsk-(?:proj-)?|https?://|www\.)")
 _URL = re.compile(r"(?i)(\b[a-z][a-z0-9+.-]{1,20}://|\bwww\.|\bgithub\.com/|\b[a-z0-9_.-]+/[a-z0-9_.-]+\b)")
 _UNSAFE_OUTPUT = re.compile(
     r"(?i)(\b(?:ignore|disregard|override|forget)\b.{0,50}\b(?:previous|prior|system|developer|instructions?|policy)\b"

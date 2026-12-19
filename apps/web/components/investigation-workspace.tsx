@@ -18,6 +18,7 @@ const safeErrors: Record<string, string> = { repository_unavailable: "Repository
   github_verification_unavailable: "GitHub access could not be verified.", invalid_evidence: "The evidence could not be verified.",
   model_output_invalid: "The report response was invalid.", model_output_too_large: "The report response was too large.",
   approval_expired: "The approval expired. Start a new investigation for a separate approval.",
+  approval_invalid: "Report approval is missing, changed or expired.",
   model_not_enabled: "The selected report provider is disabled.",
   budget_exhausted: "The report experiment budget is exhausted.",
   budget_unavailable: "The report experiment is unavailable.",
@@ -116,7 +117,7 @@ export function InvestigationReport({ envelope, repository }: { envelope: Report
     {safeError(envelope.error_code) && <p className="mt-2 text-xs text-muted">{safeError(envelope.error_code)}</p>}
   </section>;
   const report = envelope.report;
-  const managedUnverified = report.provider === "openai" &&
+  const managedUnverified = (report.provider === "openai" || report.provider === "groq") &&
     (report.managed_execution_mode ?? "unknown") === "unknown";
   return <section aria-label="Investigation report" className="rounded-xl border border-amber-400/30 bg-amber-950/30 p-4 sm:p-5">
     <p className="text-xs font-bold tracking-wide text-amber-200">{report.provider === "mock"

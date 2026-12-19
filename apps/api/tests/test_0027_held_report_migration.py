@@ -53,10 +53,16 @@ def _exercise(url, env, *, fresh):
                             "VALUES ('report','report-job','inv','snap',20,1,:sha,'ollama','qwen2.5-coder:7b',"
                             "'{}',false,'2026-01-01')"), {"sha": "a" * 40})
         engine.dispose()
+        alembic('upgrade', '0028')
+        if env.get('ALEMBIC_VERSION_TABLE_SCHEMA'):
+            probe = create_engine(url, hide_parameters=True)
+            with probe.connect() as db, pytest.raises(ModelError, match='approval_invalid'):
+                require_execution_schema(db, probe.url.database)
+            probe.dispose()
     alembic('upgrade', 'head')
     engine = create_engine(url, hide_parameters=True)
     with engine.begin() as db:
-        assert db.execute(text('SELECT version_num FROM alembic_version')).scalar_one() == '0028'
+        assert db.execute(text('SELECT version_num FROM alembic_version')).scalar_one() == '0029'
         if engine.dialect.name == 'postgresql':
             from app.evaluation.execution_schema import require_execution_schema
             require_execution_schema(db, engine.url.database)

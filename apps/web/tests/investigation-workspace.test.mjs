@@ -655,16 +655,17 @@ test("views escape untrusted issue and source text and show mock limitations", (
   assert.equal(safeCitation({ ...item, url: "javascript:alert(1)" }, repository), null);
 });
 
-test("real-provider reports retain grounding and are labeled for human review", async () => {
+for (const [provider, model] of [["openai", "gpt-5.6-terra"], ["groq", "openai/gpt-oss-120b"]])
+test(`${provider} reports retain grounding and are labeled for human review`, async () => {
   const real = structuredClone(report);
-  real.report.provider = "openai";
+  real.report.provider = provider;
   real.report.managed_execution_mode = "actual";
-  real.report.model = "gpt-5.6-terra";
+  real.report.model = model;
   real.report.disclaimer = "Model-generated possibilities require human review; they are not verified diagnoses.";
   const api = backend({ reportValue: real });
   const c = new InvestigationController(repository, api.fetch, new FakeClock());
   await c.loadIssue("5"); await c.openJob(jobId);
-  assert.equal(c.state.report.report.provider, "openai");
+  assert.equal(c.state.report.report.provider, provider);
   const html = render(views.InvestigationReport, { envelope: c.state.report, repository });
   assert.match(html, /MODEL-GENERATED REPORT — HUMAN REVIEW REQUIRED/);
   assert.doesNotMatch(html, /MOCK REPORT — DEMONSTRATION ONLY/);

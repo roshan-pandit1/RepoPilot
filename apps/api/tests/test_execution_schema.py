@@ -5,7 +5,7 @@ from app.evaluation.execution_schema import QUALIFIED_EXECUTION_HEAD, require_ex
 from app.modules.investigation.report_model import ModelError
 
 
-def test_managed_executor_schema_accepts_current_0028_postgres(factory):
+def test_managed_executor_schema_accepts_current_0029_postgres(factory):
     if factory.kw['bind'].dialect.name != 'postgresql':
         pytest.skip('PostgreSQL schema qualification required')
     with factory.begin() as db:

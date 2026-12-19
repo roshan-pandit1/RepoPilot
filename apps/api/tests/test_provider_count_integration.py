@@ -581,7 +581,7 @@ def execution_metadata(factory):
         return
     with factory.begin() as db:
         db.connection().exec_driver_sql('CREATE TABLE alembic_version (version_num varchar(32) NOT NULL)')
-        db.connection().exec_driver_sql("INSERT INTO alembic_version VALUES ('0028')")
+        db.connection().exec_driver_sql("INSERT INTO alembic_version VALUES ('0029')")
     try:
         yield
     finally:

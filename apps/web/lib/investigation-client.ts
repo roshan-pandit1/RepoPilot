@@ -29,8 +29,8 @@ export type ReportContextMetadata = { version: "ollama-report-context-v1"; input
   input_token_budget: 4096; output_token_reserve: 1024; omitted_evidence_ids: string[];
   execution_mode?: "controlled" | null };
 export type Report = { investigation_id: string; repository_id: string; issue_id: string; issue_number: number;
-  snapshot_id: string; commit_sha: string; provider: "mock" | "openai" | "ollama";
-  model: "deterministic-v1" | "gpt-5.6-terra" | "qwen2.5-coder:7b" | "qwen2.5-coder:1.5b"; status: "completed";
+  snapshot_id: string; commit_sha: string; provider: "mock" | "openai" | "groq" | "ollama";
+  model: "deterministic-v1" | "gpt-5.6-terra" | "openai/gpt-oss-120b" | "qwen2.5-coder:7b" | "qwen2.5-coder:1.5b"; status: "completed";
   summary: string; hypotheses: Hypothesis[]; missing_evidence: string[]; next_steps: string[]; warnings: string[];
   managed_execution_mode?: "simulated" | "actual" | "unknown" | null;
   disclaimer: string; input_truncated: boolean; snapshot_partial: boolean;
@@ -186,6 +186,7 @@ function reportResponse(value: unknown, job: Job, context: IssueContext, evidenc
   if (!object(r) || r.investigation_id !== job.job_id || r.repository_id !== repo.id || r.issue_id !== context.issue_id ||
       r.issue_number !== context.number || r.snapshot_id !== job.snapshot_id || r.commit_sha !== job.commit_sha ||
       !((r.provider === "mock" && r.model === "deterministic-v1") ||
+        (r.provider === "groq" && r.model === "openai/gpt-oss-120b") ||
         (r.provider === "openai" && r.model === "gpt-5.6-terra") ||
         (r.provider === "ollama" && (r.model === "qwen2.5-coder:7b" || r.model === "qwen2.5-coder:1.5b"))) || r.status !== "completed" ||
       !text(r.summary, 600) || !text(r.disclaimer, 300) || !text(r.created_at, 64) ||
@@ -195,7 +196,7 @@ function reportResponse(value: unknown, job: Job, context: IssueContext, evidenc
   // Older report responses predate context metadata. Normalize that absence
   // for legacy providers while still requiring it for local model reports.
   const managedMode = r.managed_execution_mode;
-  if (managedMode != null && (r.provider !== "openai" ||
+  if (managedMode != null && ((r.provider !== "openai" && r.provider !== "groq") ||
       !["simulated", "actual", "unknown"].includes(managedMode as string)))
     throw new Error("Invalid report execution mode.");
   const metadata = r.context_metadata ?? null;
@@ -444,7 +445,7 @@ export class InvestigationController {
     this.cancel(); this.submitting = true; const epoch = this.epoch; this.update({ busy: "report", error: "" });
     try {
       const value = await this.request(`/api/investigations/${this.repo.id}/jobs/${job.job_id}/report`, "POST");
-      if (!object(value) || !validId(value.report_job_id) || !text(value.status, 20) || !states.has(value.status) || !["mock", "openai", "ollama", "controlled"].includes(value.provider as string)) throw new Error("Invalid report submission response.");
+      if (!object(value) || !validId(value.report_job_id) || !text(value.status, 20) || (!states.has(value.status) && !(value.provider === "groq" && value.status === "held")) || !["mock", "openai", "groq", "ollama", "controlled"].includes(value.provider as string)) throw new Error("Invalid report submission response.");
       if (epoch === this.epoch) { this.reportPolls = 0; await this.loadResults(epoch, true); }
     } catch (error) { this.failed(error, epoch); }
     finally { if (epoch === this.epoch) this.submitting = false; }

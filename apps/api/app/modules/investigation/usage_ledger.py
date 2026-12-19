@@ -14,6 +14,8 @@ from app.modules.investigation.report_model import ModelError
 # 1.25x input cache writes, plus 10% regional uplift. No discount is assumed.
 # Provider price changes or additional fees must be reviewed before any real experiment.
 MODEL = 'gpt-5.6-terra'
+GROQ_MODEL = 'openai/gpt-oss-120b'
+GROQ_POLICY = 'groq-free-only-v1'
 INPUT_WINDOW = 1_050_000
 OUTPUT_LIMIT = 2048
 SYNTHETIC_INPUT_LIMIT = 4096
@@ -85,7 +87,17 @@ def require_verified_count_pricing():
     raise ModelError('count_pricing_unverified')
 
 
-def experiment_is_eligible(exp, tenant_id, *, actual=False):
+def experiment_is_eligible(exp, tenant_id, *, actual=False, groq=False):
+    if groq:
+        return bool(exp and exp.enabled and exp.tenant_id == tenant_id and exp.provider == 'groq'
+            and exp.model == GROQ_MODEL and exp.mode in ('simulated', 'actual')
+            and (not actual or exp.mode == 'actual')
+            and exp.budget_microusd == exp.investigation_budget_microusd == 0
+            and exp.max_requests == exp.max_concurrent == 1
+            and exp.max_input_tokens == SYNTHETIC_INPUT_LIMIT and exp.max_output_tokens == SYNTHETIC_OUTPUT_LIMIT
+            and exp.pricing_checked_at and exp.expires_at
+            and now() - timedelta(hours=24) <= utc(exp.pricing_checked_at) <= now()
+            and now() < utc(exp.expires_at) <= utc(exp.pricing_checked_at) + timedelta(hours=24))
     return bool(exp and exp.tenant_id == tenant_id and exp.enabled and exp.provider == 'openai'
         and exp.model == MODEL and (not actual or exp.mode == 'actual')
         and (exp.max_input_tokens == INPUT_WINDOW or (
@@ -125,7 +137,14 @@ def _usage_totals(db, experiment_id, investigation_id):
     return total + count_total, per_job + count_per_job, active, request_count
 
 
-def reserve(factory, job_id, lease):
+def _reservation_terms(exp, groq):
+    if groq:
+        return GROQ_MODEL, GROQ_POLICY, 0, 0, 0
+    return MODEL, PRICING_POLICY, INPUT_RATE_TENTHS, OUTPUT_RATE_TENTHS, upper_cost(
+        exp.max_input_tokens, exp.max_output_tokens)
+
+
+def reserve(factory, job_id, lease, *, groq=False):
     """Lock job then experiment. One reservation per job; never retry a sent request."""
     with factory.begin() as db:
         job = _locked_job(db, job_id, lease)
@@ -134,12 +153,12 @@ def reserve(factory, job_id, lease):
             raise ModelError('model_not_enabled')
         exp = db.scalar(select(InvestigationExperiment).where(
             InvestigationExperiment.id == selection.experiment_id).with_for_update())
-        if not experiment_is_eligible(exp, job.tenant_id):
+        if not experiment_is_eligible(exp, job.tenant_id, groq=groq):
             raise ModelError('budget_unavailable')
         if exp.mode == 'actual':
             if db.bind.dialect.name != 'postgresql':
                 raise ModelError('budget_unavailable')
-            if exp.max_input_tokens != INPUT_WINDOW:
+            if not groq and exp.max_input_tokens != INPUT_WINDOW:
                 # A simulated count must never unlock a reduced live reservation.
                 require_verified_actual_pricing()
         existing = db.scalar(select(InvestigationUsageReservation).where(
@@ -150,7 +169,7 @@ def reserve(factory, job_id, lease):
             # A new valid lease may take over a reservation that was never marked sent.
             existing.lease_token, existing.updated_at = lease, now()
             return existing.id, existing.max_output_tokens, existing.mode
-        amount = upper_cost(exp.max_input_tokens, exp.max_output_tokens)
+        model, policy, input_rate, output_rate, amount = _reservation_terms(exp, groq)
         total, per_job, active, request_count = _usage_totals(db, exp.id, job.investigation_id)
         if (total + amount > exp.budget_microusd
                 or per_job + amount > exp.investigation_budget_microusd
@@ -160,14 +179,14 @@ def reserve(factory, job_id, lease):
             tenant_id=job.tenant_id, repository_id=job.repository_id, investigation_id=job.investigation_id,
             snapshot_id=job.snapshot_id, lease_token=lease, state='reserved', mode=exp.mode,
             reserved_microusd=amount, max_input_tokens=exp.max_input_tokens, max_output_tokens=exp.max_output_tokens,
-            model=MODEL, pricing_policy=PRICING_POLICY, input_rate_tenths=INPUT_RATE_TENTHS,
-            output_rate_tenths=OUTPUT_RATE_TENTHS)
+            model=model, pricing_policy=policy, input_rate_tenths=input_rate,
+            output_rate_tenths=output_rate)
         db.add(reservation)
         db.flush()
         return reservation.id, reservation.max_output_tokens, reservation.mode
 
 
-def mark_sent(factory, job_id, lease, reservation_id, *, before_mark=None, before_selection=None):
+def mark_sent(factory, job_id, lease, reservation_id, *, before_mark=None, before_selection=None, groq=False):
     with factory.begin() as db:
         job = _locked_job(db, job_id, lease)
         if before_selection is not None:
@@ -180,13 +199,14 @@ def mark_sent(factory, job_id, lease, reservation_id, *, before_mark=None, befor
             InvestigationExperiment.id == selection.experiment_id).with_for_update())
         row = db.scalar(select(InvestigationUsageReservation).where(
             InvestigationUsageReservation.id == reservation_id).with_for_update())
-        if (not experiment_is_eligible(exp, job.tenant_id) or not row or row.job_id != job.id
+        if groq and (before_mark is None or before_selection is None):
+            raise ModelError('approval_invalid')
+        if (not experiment_is_eligible(exp, job.tenant_id, groq=groq) or not row or row.job_id != job.id
                 or row.experiment_id != exp.id or row.lease_token != lease or row.state != 'reserved'
                 or row.mode != exp.mode or row.max_output_tokens != exp.max_output_tokens
-                or row.max_input_tokens != exp.max_input_tokens or row.model != MODEL
-                or row.pricing_policy != PRICING_POLICY or row.input_rate_tenths != INPUT_RATE_TENTHS
-                or row.output_rate_tenths != OUTPUT_RATE_TENTHS
-                or row.reserved_microusd != upper_cost(row.max_input_tokens, row.max_output_tokens)):
+                or row.max_input_tokens != exp.max_input_tokens
+                or (row.model, row.pricing_policy, row.input_rate_tenths, row.output_rate_tenths,
+                    row.reserved_microusd) != _reservation_terms(exp, groq)):
             raise ModelError('budget_unavailable')
         total, per_job, active, request_count = _usage_totals(db, exp.id, job.investigation_id)
         if (total > exp.budget_microusd or per_job > exp.investigation_budget_microusd
