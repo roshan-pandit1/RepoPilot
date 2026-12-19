@@ -49,18 +49,34 @@ Use the existing synthetic GitHub and authentication fixtures. Select the provid
 
 ## Worker credential
 
-Keep `GROQ_API_KEY` absent from the web, API, dispatcher, fixtures, shared env files and task arguments. Do not put the key in a tracked file, command line, grant, chat or logs. Prefer process-scoped secret injection into the dedicated worker. For interactive zsh, the following starts only that worker in an already authorized, isolated application environment from `apps/api` with its locked virtual environment active. Run only after the approval gates pass. Input is hidden and confined to the subshell.
+Use a private foreground macOS terminal without recording. Start in `apps/api`. Supply the absolute path to the locked virtual environment's Python and the existing owner-only synthetic run directory outside Git. Keep the key out of shell variables, commands, grants, logs, shared configuration and chat. Enter it only at the hidden prompt. The launcher requires a foreground TTY and refuses redirected input. Never pipe a key into it.
+
+### Offline credential binding
 
 ```zsh
-(
-  set +x
-  read -rs 'GROQ_API_KEY?Groq API key: ' || exit 1
-  printf '\n'
-  [[ -n "$GROQ_API_KEY" ]] || exit 1
-  export GROQ_API_KEY
-  exec python -m celery -A app.workers.tasks:celery worker --pool=solo --concurrency=1 --loglevel=WARNING --without-mingle --without-gossip
-)
+/bin/zsh -f evaluation/groq-worker.zsh /absolute/venv/bin/python --bind /absolute/private/run
 ```
+
+The launcher verifies the held `exact_function` preview and its time limits. A dedicated solo Celery worker with an in-memory broker reads the key with echo disabled. The worker checks the existing provider's credential format and presence at startup, then exits. Only the SHA-256 fingerprint required by the grant is written to `worker-key.sha256` (0600, outside the preview). A different key cannot replace the binding. This operation neither contacts Groq nor validates account access. It cannot release a job.
+
+Both modes clear inherited settings, disable tracing and core dumps, suppress worker logging and use a single process. While the worker holds the key, its Python audit hook rejects child creation and exec. The worker removes the variable on exit from credential scope. Run on a trusted host with a private terminal. The launcher does not protect against a privileged process inspecting memory.
+
+### Authorized service
+
+Review the identity of the project the key belongs to, available quota, Free plan with no paid conversion or fallback and effective inference Zero Data Retention. Stop on any unknown. Keep the operator's reviewed records in the same 0700 run directory as `groq-grant.json`. Each file must be private, regular and bound by its exact byte digest in that grant.
+
+- `project.json` records `key_project_confirmed` and `model_allowed` as true.
+- `free_terms.json` records `free_only` and `quota_verified` as true, `paid_conversion` and `paid_fallback` as false, and `max_charge_microusd` as zero.
+- `privacy_review.json` records `inference_zdr` as true. Keep supporting redacted evidence and the review time private.
+- `approval.json` records the human's exact one-use decision. The grant also binds `preview/input-bound.json` and the previously bound key fingerprint. No key material goes into these records.
+
+Only after the existing operator release, use the same Python and run paths with the prepared fixture's `private-fixture-env.json`, `pgpass`, and private Redis socket `groq.sock`. Keep ordinary dispatchers and workers off this disposable environment.
+
+```zsh
+/bin/zsh -f evaluation/groq-worker.zsh /absolute/venv/bin/python --serve /absolute/private/run
+```
+
+The launcher checks the operator release, access, pending outbox, unused approval and reviewed records before prompting. Re-enter the same key. Wait for the dedicated ready message. Only then can the separate, credential-free operator dispatch the one pending outbox record via `dispatch_once` with its `publish_report` callback targeting `generate_mock_report.apply_async(args=[job_id], task_id=job_id, queue="groq-" + job_id, retry=False)` for the reviewed ID. The launcher never publishes. It accepts only the report task with the matching job and Celery ID and zero retries. The existing worker lease, send-time approval, evidence, billing and validation checks still apply. The worker stops after one task or expires while idle. Stop on any error and inspect the durable ledger. Never automatically restart, redispatch, change keys or reuse approval.
 
 ## Offline regression
 

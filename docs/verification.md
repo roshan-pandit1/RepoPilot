@@ -2,6 +2,10 @@
 
 The [managed report experiment](managed-report-experiment.md) records the provider comparison, synthetic disclosure scope, spending limits and outstanding live execution gates.
 
+## Phase 4B private Groq worker prompt
+
+From `apps/api`, `python -B -m pytest -q tests/test_groq_worker_launcher.py` passed nine focused checks on macOS. Disposable strings and a pseudo-terminal exercised the solo worker's offline binding, hidden input with shell tracing initially enabled, refusal to replace the fingerprint, interrupt handling, restoration of terminal echo and rejection of redirected input. Tests also cover review mismatches, privacy, free-only checks and environment cleanup on error. Ruff and the zsh syntax check passed. No actual credential, approved delivery, provider authentication or inference was tested here. The [operator instructions](groq-managed-reports.md#worker-credential) require a separate release.
+
 ## Phase 4B controlled Groq reports on schema 0029
 
 See [the provider contract and worker instructions](groq-managed-reports.md). The experiment is restricted to the frozen synthetic fixtures. No external generation, account probe, paid capability or token-count request was authorized or exercised.
