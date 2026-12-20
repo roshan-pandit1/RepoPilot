@@ -18,7 +18,8 @@ from app.evaluation.groq_approval import _binding, release_groq
 from app.modules.investigation import report_worker
 from app.modules.investigation.groq_provider import (
     ENDPOINT, GROQ_MODEL, ROOT, GroqInvestigationModel, groq_disclosure, parse_chat, worker_secret)
-from app.modules.investigation.report_model import ModelError
+from app.modules.investigation.report_diagnostics import capture_report_metrics
+from app.modules.investigation.report_model import ModelError, validate_draft
 from test_auth_enrollment import github_auth as github_auth
 from test_investigation_reports import report_url
 from test_managed_synthetic_reports import deliver_twice, setup_case
@@ -89,6 +90,21 @@ def stage(case, client, factory, github, monkeypatch):
     assert body == expected and review == {**unbound, 'evidence_binding': review['evidence_binding']}
     assert len(review['evidence_binding']['fingerprints']) == len(review['evidence'])
     assert review['fixture_id'] == case and review['request_sha256'] == digest(canonical(body))
+    assert review['version'] == 'groq-synthetic-review-v2'
+    assert 'Each text 1-140 nonblank chars' in body['messages'][0]['content']
+    fields = body['response_format']['json_schema']['schema']['$defs']['Reference']['properties']
+    if review['evidence']:
+        assert fields['chunk_id']['enum'] == [item['chunk_id'] for item in review['evidence']]
+        assert fields['snapshot_id']['enum'] == [review['snapshot_id']]
+        assert fields['commit_sha']['enum'] == [review['source_commit']]
+        assert 'Cite exact ranges' in body['messages'][0]['content']
+    else:
+        assert 'No hypotheses' in body['messages'][0]['content']
+        assert all('enum' not in node for node in fields.values())
+    if case == 'exact_function':
+        # The frozen fixture uses fixed-length IDs. The operator independently
+        # recomputes and pins the Harmony bound before each real approval.
+        assert len(canonical(body)) + 372 <= 4096
     assert client.get(report_url(parent)).json()['approval_state'] == 'pending'
     with factory() as db:
         assert db.get(InvestigationReportOutbox, job) is None
@@ -122,7 +138,7 @@ def test_groq_rejected_approvals_and_limits(client, factory, github_auth, monkey
 
 
 @pytest.mark.parametrize('case_id', ['interactive', 'exact_function', 'ambiguous', 'no_evidence', 'provider_error',
-                                     'invalid_citation', 'expired', 'revoked', 'evidence_changed', 'missing'])
+                                     'invalid_citation', 'invalid_draft', 'expired', 'revoked', 'evidence_changed', 'missing'])
 def test_groq_delivery(case_id, client, factory, github_auth, monkeypatch, tmp_path, execution_metadata):
     if not os.environ.get('REPOPILOT_MANAGED_REDIS_SOCKET'):
         pytest.skip('Requires isolated Redis and PostgreSQL')
@@ -191,6 +207,8 @@ def test_groq_delivery(case_id, client, factory, github_auth, monkeypatch, tmp_p
             'missing_or_contradictory': ['Missing runtime context.'], 'evidence': refs,
             'contradictory_evidence': []}] if refs else [], 'missing_evidence': ['Missing runtime context.'],
             'next_steps': ['Review the fixture.'], 'warnings': ['Synthetic response.']}
+        if case_id == 'invalid_draft':
+            draft['next_steps'] = ['untrusted-text'] * 5
         assert set(draft) == set(schema['required'])
         for hypothesis in draft['hypotheses']:
             assert set(hypothesis) == set(schema['$defs']['HypothesisDraft']['required'])
@@ -215,7 +233,22 @@ def test_groq_delivery(case_id, client, factory, github_auth, monkeypatch, tmp_p
             db.delete(db.get(InvestigationExecutorApproval, approval))
     if case_id == 'revoked':
         github_auth.repositories = lambda *args: []
+    metrics = []
+    original = report_worker.process_report
+
+    def observe(*args, **kwargs):
+        with capture_report_metrics() as observation:
+            metrics.append(observation)
+            return original(*args, **kwargs)
+
+    monkeypatch.setattr(report_worker, 'process_report', observe)
     deliver_twice(factory, job, deliveries, scoped=interactive)
+    assert len(metrics) == 2 and metrics[1].transport_ns is None
+    if case_id in ('interactive', 'invalid_draft', 'invalid_citation'):
+        assert metrics[0].transport_ns > 0
+        assert (metrics[0].input_tokens, metrics[0].output_tokens, metrics[0].reasoning_tokens) == (1000, 250, 75)
+        assert metrics[0].rejection == ('too_many_items' if case_id == 'invalid_draft' else None)
+        assert 'untrusted-text' not in repr(metrics)
     if interactive:
         with factory() as db:
             used = db.scalars(select(InvestigationExecutorApproval)).one()
@@ -247,6 +280,10 @@ def test_groq_delivery(case_id, client, factory, github_auth, monkeypatch, tmp_p
             assert task.status in ('failed', 'cancelled') and db.scalar(select(InvestigationRealReport)) is None
             if case_id == 'provider_error':
                 assert task.error_code == 'model_billing_unknown'
+            if case_id == 'invalid_draft':
+                assert task.error_code == 'model_output_invalid'
+            if case_id == 'invalid_citation':
+                assert task.error_code == 'model_evidence_invalid'
             return
         assert usage.accounted_microusd == 0 and (usage.input_tokens, usage.output_tokens) == (1000, 250)
         assert task.status == 'completed'
@@ -298,3 +335,63 @@ def test_only_matching_private_review_can_bind_worker_key(client, factory, githu
                 _binding(db, job, review, expiry, False, sending=True)
         assert db.scalar(select(InvestigationExecutorApproval)) is None
         assert db.scalar(select(InvestigationUsageReservation)) is None
+
+
+@pytest.mark.parametrize(('failure', 'category'), [
+    ('json', 'invalid_json'), ('unknown', 'invalid_shape'), ('empty', 'empty_text'),
+    ('text', 'invalid_text_length'), ('reference', 'invalid_reference_format'),
+    ('many', 'too_many_items'), ('blank', 'empty_text'), ('long_item', 'invalid_text_length'),
+])
+def test_diagnostic_categories_keep_untrusted_output_private(failure, category):
+    from test_report_model import package
+    from app.modules.investigation.report_model import MockInvestigationModel, model_request
+
+    request = package()
+    draft = json.loads(MockInvestigationModel().generate(model_request(request), timeout_seconds=2).raw_json)
+    if failure == 'unknown':
+        draft['untrusted'] = 'untrusted'
+    if failure == 'empty':
+        draft['summary'] = ''
+    if failure == 'blank':
+        draft['warnings'] = ['  ']
+    if failure == 'text':
+        draft['summary'] = 'untrusted' * 100
+    if failure == 'long_item':
+        draft['warnings'] = ['untrusted' * 100]
+    if failure == 'reference':
+        draft['hypotheses'][0]['evidence'][0]['chunk_id'] = 'untrusted'
+    if failure == 'many':
+        draft['warnings'] = ['untrusted'] * 5
+    raw = 'untrusted{' if failure == 'json' else json.dumps(draft)
+    with capture_report_metrics() as metrics:
+        result = parse_chat(json.dumps(response(raw)))
+        with pytest.raises(ModelError, match='^model_output_invalid$'):
+            validate_draft(result, request)
+    assert metrics.rejection == category and 'untrusted' not in repr(metrics)
+    with capture_report_metrics() as fresh:
+        assert fresh.rejection is None and fresh.reasoning_tokens is None
+
+
+def test_worker_diagnostic_receipt_is_one_use_and_after_cleanup(tmp_path, monkeypatch):
+    from uuid import uuid4
+    from evaluation.groq_worker import _save_metrics
+    from app.modules.investigation.report_diagnostics import note_transport
+    from stat import S_IMODE
+
+    job = str(uuid4())
+    packet = response('untrusted')
+    del packet['usage']['completion_tokens_details']
+    with capture_report_metrics() as metrics:
+        note_transport(765)
+        parse_chat(json.dumps(packet))
+    monkeypatch.setenv('GROQ_API_KEY', 'synthetic-placeholder')
+    with pytest.raises(ValueError):
+        _save_metrics(tmp_path, job, metrics)
+    monkeypatch.delenv('GROQ_API_KEY')
+    _save_metrics(tmp_path, job, metrics)
+    file = tmp_path / 'worker-metrics.json'
+    assert S_IMODE(file.stat().st_mode) == 0o600
+    assert json.loads(file.read_bytes()) == dict(job_id=job, transport_ns=765, input_tokens=1000,
+        output_tokens=250, reasoning_tokens=None, validation_category=None)
+    with pytest.raises(FileExistsError):
+        _save_metrics(tmp_path, job, metrics)

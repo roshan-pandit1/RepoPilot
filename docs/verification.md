@@ -6258,3 +6258,9 @@ The interactive case uses a foreground pseudo-terminal and controlled responses.
 ### Visible approval prompt on macOS
 
 The focused offline run passed 49 tests with external egress denied, disposable PostgreSQL and private Redis. It selected `tests/test_groq_confirmation.py`, `tests/test_groq_worker_launcher.py` and `tests/test_groq_reports.py::test_groq_delivery[interactive]`. Foreground terminal tests cover visible exact matching, editing, plain line endings, fragmented bracketed paste with a separate Return, and rejection of multiple lines, malformed sequences, encoding errors, whitespace, case changes and wrong jobs. Diagnostics contain fixed categories only. The credential prompt stays hidden. The old generic mismatch record cannot identify the original input.
+
+### Groq draft validation and one-use accounting
+
+The affected PostgreSQL and Redis run passed 172 tests with public egress blocked. The selections were `test_groq_reports.py`, `test_report_model.py`, `test_groq_worker_launcher.py`, `test_investigation_reports.py`, `test_real_report_foundation.py`, `test_managed_synthetic_reports.py` and `test_managed_http_deadline.py` under `apps/api/tests`. The first run exposed an unsupported file-opening argument in the receipt writer. The corrected writer creates an exclusive owner-only file after credential cleanup. The rejection tests preserve the public error codes while keeping provider text out of the receipt.
+
+Two additional controlled WebKit runs exercised the Next.js report submission, held state, queue processing, authenticated history and refresh. One reopened a controlled Groq report with a pinned citation. The other reopened a provider failure without a fallback report. Neither case qualifies a genuine model response.

@@ -213,12 +213,28 @@ def check_release(run, job, review, *, sending):
         return expiry
 
 
+def _save_metrics(run, job_id, metrics):
+    """Write bounded metadata only after credential cleanup. Never a raw response."""
+    from app.modules.investigation.report_diagnostics import Rejection
+
+    require(KEY not in os.environ and str(UUID(job_id)) == job_id)
+    reason = metrics.rejection
+    require(reason is None or type(reason) is Rejection)
+    numbers = dict(transport_ns=metrics.transport_ns, input_tokens=metrics.input_tokens,
+                   output_tokens=metrics.output_tokens, reasoning_tokens=metrics.reasoning_tokens)
+    require(all(n is None or type(n) is int and n >= 0 for n in numbers.values()))
+    payload = dict(job_id=job_id, validation_category=reason.value if reason else None, **numbers)
+    with open(run / "worker-metrics.json", "x", opener=lambda path, flags: os.open(path, flags, 0o600)) as f:
+        json.dump(payload, f, sort_keys=True)
+
+
 def run_worker(run, job, review, serve):
     from celery import signals
     from celery.worker import state
     from celery.worker.worker import WorkController
     from app.modules.investigation.groq_provider import worker_secret
     from app.workers.tasks import celery, generate_mock_report
+    from app.modules.investigation.report_diagnostics import capture_report_metrics
 
     require(not celery.conf.task_always_eager)
     queue = "groq-" + job["job_id"]
@@ -274,11 +290,15 @@ def run_worker(run, job, review, serve):
     retry_limit = generate_mock_report.max_retries
     generate_mock_report.max_retries = 0
 
+    metrics = None
+
     def bound(job_id):
+        nonlocal metrics
         require(serve and ready_seen and not attempted and job_id == job["job_id"]
                 and generate_mock_report.request.id == job_id and not generate_mock_report.request.retries)
         signal.alarm(0)
-        return original(job_id)
+        with capture_report_metrics() as metrics:
+            return original(job_id)
 
     generate_mock_report.run = bound
     signals.task_postrun.connect(finished, weak=False)
@@ -297,6 +317,8 @@ def run_worker(run, job, review, serve):
         generate_mock_report.max_retries = retry_limit
         signals.task_postrun.disconnect(finished)
     require(KEY not in os.environ)
+    if serve and metrics is not None:
+        _save_metrics(run, job["job_id"], metrics)
     print("Worker stopped. Credential removed. " +
           ("Inspect the report ledger before any further action." if serve else
            "Credential format verified offline. Only its private fingerprint was bound. No dispatch."))
