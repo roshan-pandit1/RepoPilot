@@ -61,6 +61,12 @@ The launcher verifies the held `exact_function` preview and its time limits. A d
 
 Both modes clear inherited settings, disable tracing and core dumps, suppress worker logging and use a single process. While the worker holds the key, its Python audit hook rejects child creation and exec. The worker removes the variable on exit from credential scope. Run on a trusted host with a private terminal. The launcher does not protect against a privileged process inspecting memory.
 
+### Key rotation
+
+Retire the previous run before binding a replacement. Confirm no send or uncertain reservation exists, stop if work is in flight, and preserve its private evidence. An operator creates an owner-only `binding-retired.json` marker on that run. The launcher refuses a marked run, including when the original approval would otherwise still be valid. This local action cannot revoke a key at Groq.
+
+Prepare a new held fixture with new identifiers and approval. In its private run directory, `retired-keys.json` contains a nonempty JSON array of retired SHA-256 fingerprints, including earlier rotations. Pin the SHA-256 of its exact bytes in the new `preview/held.json` field `retired_keys_sha256` before freezing the preview. Never include a credential in either file. The launcher rejects missing or altered rotation records and refuses a retired key during both offline binding and grant review. Use the normal `--bind` prompt. Recheck key origin, plan, ZDR, capacity and expiry before seeking a new release. Never transfer the previous grant.
+
 ### Authorized service
 
 Review the identity of the project the key belongs to, available quota, Free plan with no paid conversion or fallback and effective inference Zero Data Retention. Stop on any unknown. Keep the operator's reviewed records in the same 0700 run directory as `groq-grant.json`. Each file must be private, regular and bound by its exact byte digest in that grant.

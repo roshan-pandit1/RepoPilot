@@ -4,6 +4,8 @@ The [managed report experiment](managed-report-experiment.md) records the provid
 
 ## Phase 4B private Groq worker prompt
 
+The rotation follow-up reproduced acceptance of a superseded test credential in a new run and during grant review. Both regression cases failed before the guard. The focused macOS launcher suite then passed 14 tests, including rejection of a retired run, old key and missing or altered history. A different disposable key bound successfully through the hidden prompt. These checks made no external calls.
+
 From `apps/api`, `python -B -m pytest -q tests/test_groq_worker_launcher.py` passed nine focused checks on macOS. Disposable strings and a pseudo-terminal exercised the solo worker's offline binding, hidden input with shell tracing initially enabled, refusal to replace the fingerprint, interrupt handling, restoration of terminal echo and rejection of redirected input. Tests also cover review mismatches, privacy, free-only checks and environment cleanup on error. Ruff and the zsh syntax check passed. No actual credential, approved delivery, provider authentication or inference was tested here. The [operator instructions](groq-managed-reports.md#worker-credential) require a separate release.
 
 ## Phase 4B controlled Groq reports on schema 0029

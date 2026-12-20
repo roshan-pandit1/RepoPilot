@@ -11,6 +11,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import resource
 import signal
 import stat
@@ -48,11 +49,28 @@ def now():
     return datetime.now(timezone.utc)
 
 
+def check_rotation(run, job, fingerprint=None):
+    """A retired run stays closed. A replacement run pins its private denylist."""
+    require(not os.path.lexists(run / "binding-retired.json"))
+    path = run / "retired-keys.json"
+    if "retired_keys_sha256" not in job:
+        require(not os.path.lexists(path))
+        return
+    raw = private(path).read_bytes()
+    require(sha256(raw).hexdigest() == job["retired_keys_sha256"])
+    retired = json.loads(raw)
+    require(isinstance(retired, list) and retired)
+    for item in retired:
+        require(isinstance(item, str) and re.fullmatch("[0-9a-f]{64}", item))
+        require(fingerprint is None or not compare_digest(fingerprint, item))
+
+
 def identity(run):
     private(run, stat.S_ISDIR)
     require(not run.is_relative_to(API.parents[1]))
     preview = private(run / "preview", stat.S_ISDIR)
     job = read(preview / "held.json")
+    check_rotation(run, job)
     review = read(preview / "manifest.json")
     require(job["database"] == run.name and job["job_status"] == "held" and job["attempts"] == 0
             and review["fixture_id"] == "exact_function" and review["provider"] == "groq"
@@ -136,6 +154,7 @@ def configure(run, job, serve):
 def reviewed_terms(run, job, grant):
     # The operator reviews dashboard evidence. Bind the exact reviewed records
     # to the existing approval protocol. No inference about plan from a key.
+    check_rotation(run, job, grant["key_sha256"])
     for name in ("project", "free_terms", "privacy_review", "approval"):
         require(digest(run / (name + ".json")) == grant[name + "_sha256"])
     project = read(run / "project.json")
@@ -224,6 +243,7 @@ def run_worker(run, job, review, serve):
     def ready(consumer):
         nonlocal ready_seen
         require(not ready_seen and identity(run) == (job, review))
+        check_rotation(run, job, key_digest)
         require(compare_digest(sha256(worker_secret().get_secret_value().encode()).hexdigest(), key_digest))
         if serve:
             expiry = check_release(run, job, review, sending=True)
@@ -265,6 +285,7 @@ def run_worker(run, job, review, serve):
     handler = signal.signal(signal.SIGALRM, expire)
     try:
         with credential() as key_digest:
+            check_rotation(run, job, key_digest)
             if serve:
                 check_release(run, job, review, sending=True)
             worker.start()

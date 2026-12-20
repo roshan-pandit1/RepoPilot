@@ -91,6 +91,29 @@ def interactive(run, entered, *, interrupt=False):
             os.waitpid(pid, 0)
 
 
+def test_rotated_binding_rejects_retired_key_and_preserves_both_records(run):
+    previous = b"gsk_" + secrets.token_hex(28).encode()
+    replacement = b"gsk_" + secrets.token_hex(28).encode()
+    held = run / "preview/held.json"
+    retired = run / "retired-keys.json"
+    pinned = write(retired, [hashlib.sha256(previous).hexdigest()])
+    write(held, json.loads(held.read_bytes()) | {"retired_keys_sha256": pinned})
+    assert interactive(run, previous)[0] != 0
+    assert not (run / "worker-key.sha256").exists()
+    assert interactive(run, replacement)[0] == 0
+    assert (run / "worker-key.sha256").read_text() == hashlib.sha256(replacement).hexdigest()
+    assert hashlib.sha256(retired.read_bytes()).hexdigest() == pinned
+
+
+def test_retirement_blocks_preflight_before_prompt(run):
+    from evaluation.groq_worker import identity
+
+    identity(run)
+    write(run / "binding-retired.json", {})
+    with pytest.raises(ValueError):
+        identity(run)
+
+
 def test_offline_worker_binds_fingerprint_only_and_refuses_replacement(run):
     synthetic = b"gsk_" + secrets.token_hex(28).encode()
     status, output = interactive(run, synthetic)
@@ -109,9 +132,19 @@ def test_bad_key_or_interruption_restores_terminal(run, interrupt):
     assert not (run / "worker-key.sha256").exists()
 
 
-@pytest.mark.parametrize("case", ["redirected", "expired", "changed", "no_grant"])
+@pytest.mark.parametrize("case", ["redirected", "expired", "changed", "no_grant", "retired", "missing_history", "changed_history"])
 def test_no_environment_or_stdin_fallback(run, case):
     secret = "gsk_" + secrets.token_hex(28)
+    if case == "retired":
+        write(run / "binding-retired.json", {})
+    if case in ("missing_history", "changed_history"):
+        path = run / "preview/held.json"
+        write(path, json.loads(path.read_bytes()) | {"retired_keys_sha256": "a" * 64})
+        if case == "changed_history":
+            write(run / "retired-keys.json", [])
+        from evaluation.groq_worker import identity
+        with pytest.raises(FileNotFoundError if case == "missing_history" else ValueError):
+            identity(run)
     if case == "changed":
         write(run / "preview/request.json", {"change": True})
     if case == "expired":
@@ -148,6 +181,12 @@ def test_private_review_requires_zdr_and_zero_cost(run):
         else:
             with pytest.raises(ValueError):
                 reviewed_terms(run, job, grant)
+    # Even a matching credential file and reviewed grant cannot revive a retired key.
+    job["retired_keys_sha256"] = write(run / "retired-keys.json", [grant["key_sha256"]])
+    with pytest.raises(ValueError):
+        reviewed_terms(run, job, grant)
+    job.pop("retired_keys_sha256")
+    (run / "retired-keys.json").unlink()
     write(run / "project.json", {"changed": True})
     with pytest.raises(ValueError):
         reviewed_terms(run, job, grant)
