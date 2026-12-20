@@ -64,28 +64,99 @@ class Review:
         return "APPROVE FREE ZDR 5120 " + self.job[:8]
 
 
-def _read_line(review):
-    # ICANON returns a single line. A partial Ctrl-D read is never approval.
-    limit = min(480, review.remaining())
-    end = time.monotonic() + limit
-    print(f"Job {review.job}\nRequest SHA-256 {review.request}\nManifest SHA-256 {review.manifest}")
-    print("Type only the following line and press Return. Input is hidden. Empty input cancels.")
-    print(review.phrase, flush=True)
-    ready = select.select([0], [], [], max(0, end - time.monotonic()))[0]
-    check(ready and time.monotonic() < end, "confirmation_timeout")
-    review.remaining()
-    raw = os.read(0, 300)
-    check(raw, "terminal_eof")
-    check(len(raw) < 300, "confirmation_too_long")
-    check(raw.endswith(b"\n"), "incomplete_confirmation")
-    line = raw[:-1]
+_PASTE_BEGIN = b"\x1b[200~"
+_PASTE_END = b"\x1b[201~"
+
+
+def _validate_line(line, expected):
+    """Compare the exact ASCII phrase. Classification never alters the decision."""
+    if compare_digest(line, expected):
+        return
     check(line, "confirmation_cancelled")
+    try:
+        text = line.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        raise ConfirmationError("confirmation_invalid_encoding") from None
+    check(not any(c.isspace() and not c.isascii() for c in text), "confirmation_unicode_whitespace")
+    check(not any(c in "\ufeff\u200b\u200c\u200d\u2060" for c in text), "confirmation_invisible_format")
+    check(text.isascii(), "confirmation_non_ascii")
     check(line == line.strip(b" \t"), "confirmation_edge_whitespace")
-    if line.startswith(b"APPROVE FREE ZDR 5120 ") and not compare_digest(line, review.phrase.encode("ascii")):
-        raise ConfirmationError("confirmation_job_mismatch")
-    check(compare_digest(line, review.phrase.encode("ascii")), "confirmation_mismatch")
-    review.remaining()
-    return datetime.now(timezone.utc)
+    check(b"\t" not in line and b"  " not in line, "confirmation_spacing")
+    check(line[:1] not in (b'"', b"'", b"\x60") and line[-1:] not in (b'"', b"'", b"\x60"),
+          "confirmation_copy_format")
+    check(line.lower() != expected.lower(), "confirmation_case_mismatch")
+    check(not line.startswith(b"APPROVE FREE ZDR 5120 "), "confirmation_job_mismatch")
+    raise ConfirmationError("confirmation_mismatch")
+
+
+def _read_line(review):
+    """Render only the public template. Never echo an arbitrary paste, control sequence or key."""
+    end = time.monotonic() + min(480, review.remaining())
+    expected = review.phrase.encode("ascii")
+    print(f"Job {review.job}\nRequest SHA-256 {review.request}\nManifest SHA-256 {review.manifest}")
+    print("Type or paste only the displayed phrase. Check the visible line, then press Return.")
+    print("A ? marks a mismatch. Backspace edits, Ctrl-U clears, empty Return cancels.")
+    print("Never enter the key here.")
+    print("\x1b[?2004h" + review.phrase + "\n> ", end="", flush=True)
+    line = bytearray()
+    paste = None
+    escape = b""
+
+    def show(value):
+        check(len(line) + len(value) < 300, "confirmation_too_long")
+        # Draw only characters taken from the public expected phrase.
+        rendered = bytes(expected[i] if i < len(expected) and expected[i] == b else ord("?")
+                         for i, b in enumerate(value, start=len(line)))
+        line.extend(value)
+        print(rendered.decode("ascii"), end="", flush=True)
+
+    while True:
+        ready = select.select([0], [], [], max(0, end - time.monotonic()))[0]
+        check(ready and time.monotonic() < end, "confirmation_timeout")
+        review.remaining()
+        data = os.read(0, 512)
+        check(data, "terminal_eof")
+        for index, byte in enumerate(data):
+            if escape or byte == 27:
+                escape += bytes([byte])
+                marker = _PASTE_BEGIN if paste is None else _PASTE_END
+                check(marker.startswith(escape), "confirmation_terminal_sequence")
+                if escape == marker:
+                    escape = b""
+                    if paste is None:
+                        paste = bytearray()
+                    else:
+                        # Accept one copied line terminator as framing. A paste
+                        # never submits itself. Require Return outside the frame.
+                        value = bytes(paste)
+                        if value.endswith(b"\r\n"):
+                            value = value[:-2]
+                        elif value.endswith((b"\n", b"\r")):
+                            value = value[:-1]
+                        check(b"\n" not in value and b"\r" not in value, "confirmation_multiline")
+                        check(value and not any(c < 32 or c == 127 for c in value if c != 9),
+                              "confirmation_paste_format")
+                        show(value)
+                        paste = None
+            elif paste is not None:
+                check(len(paste) < 302, "confirmation_too_long")
+                paste.append(byte)
+            elif byte in (10, 13):
+                check(data[index:] in (b"\n", b"\r", b"\r\n"), "confirmation_multiline")
+                _validate_line(bytes(line), expected)
+                review.remaining()
+                check(time.monotonic() < end, "confirmation_timeout")
+                return datetime.now(timezone.utc)
+            elif byte == 4:
+                raise ConfirmationError("incomplete_confirmation" if line else "terminal_eof")
+            elif byte in (8, 127, 21):
+                erased = len(line) if byte == 21 else min(len(line), 1)
+                if erased:
+                    del line[-erased:]
+                    print("\b \b" * erased, end="", flush=True)
+            else:
+                check(byte >= 32 or byte == 9, "confirmation_terminal_sequence")
+                show(bytes([byte]))
 
 
 def confirm(review):
@@ -100,17 +171,24 @@ def confirm(review):
     previous = {}
     try:
         original = termios.tcgetattr(0)
-        hidden = original[:]
-        hidden[0] = (hidden[0] | termios.ICRNL) & ~(termios.IGNCR | termios.INLCR)
-        hidden[3] = (hidden[3] | termios.ISIG | termios.ICANON) & ~(termios.ECHO | termios.ECHONL)
+        editor = original[:]
+        editor[6] = original[6][:]
+        editor[0] &= ~(termios.ICRNL | termios.IGNCR | termios.INLCR | termios.ISTRIP | termios.IXON)
+        editor[3] = (editor[3] | termios.ISIG) & ~(
+            termios.ICANON | termios.IEXTEN | termios.ECHO | termios.ECHONL)
+        editor[6][termios.VMIN] = 1
+        editor[6][termios.VTIME] = 0
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGTSTP):
             previous[sig] = signal.signal(sig, interrupted)
         try:
             # Discard stale input BEFORE displaying the phrase. No file I/O or
             # terminal flush may discard a reply once that prompt is visible.
-            termios.tcsetattr(0, termios.TCSAFLUSH, hidden)
+            termios.tcsetattr(0, termios.TCSAFLUSH, editor)
             check(not termios.tcgetattr(0)[3] & termios.ECHO, "terminal_echo_enabled")
-            return _read_line(review)
+            try:
+                return _read_line(review)
+            finally:
+                print("\x1b[?2004l", flush=True)
         finally:
             termios.tcsetattr(0, termios.TCSAFLUSH, original)
     except (KeyboardInterrupt, InterruptedError):

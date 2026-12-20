@@ -6254,3 +6254,7 @@ The focused offline run passed 35 tests on disposable PostgreSQL with private Re
 - `test_only_matching_private_review_can_bind_worker_key`
 
 The interactive case uses a foreground pseudo-terminal and controlled responses. Rejected decisions leave the job held. One valid decision yields one consumed approval, one processed outbox, one worker claim and one simulated report across two deliveries. Enrollment sync remains unchanged. These checks make no claim about live provider execution. See [Groq operator safeguards](groq-managed-reports.md#authorized-service).
+
+### Visible approval prompt on macOS
+
+The focused offline run passed 49 tests with external egress denied, disposable PostgreSQL and private Redis. It selected `tests/test_groq_confirmation.py`, `tests/test_groq_worker_launcher.py` and `tests/test_groq_reports.py::test_groq_delivery[interactive]`. Foreground terminal tests cover visible exact matching, editing, plain line endings, fragmented bracketed paste with a separate Return, and rejection of multiple lines, malformed sequences, encoding errors, whitespace, case changes and wrong jobs. Diagnostics contain fixed categories only. The credential prompt stays hidden. The old generic mismatch record cannot identify the original input.

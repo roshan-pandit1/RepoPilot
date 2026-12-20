@@ -23,7 +23,7 @@ def synthetic_review():
 
 
 def tty_answer(review, case):
-    """Exercise a foreground terminal, without ever echoing a response into pytest logs."""
+    """Never include a terminal transcript in test output."""
     import pty
     import termios
 
@@ -78,13 +78,39 @@ print('DECISION accepted',flush=True)
                                "trailing": ok+b" \n", "wrong_job": ok[:-8]+wrong+b"\n",
                                "invalid": b"untrusted-test-marker\n", "empty": b"\n",
                                "eof": b"\x04", "partial": ok+b"\x04"}
-                    os.write(terminal, replies[case])
+                    opening, closing = b"\x1b[200~", b"\x1b[201~"
+                    replies.update({
+                        "crlf": ok+b"\r\n", "case": ok.lower()+b"\n",
+                        "nbsp": ok.replace(b" ", b"\xc2\xa0", 1)+b"\r",
+                        "unicode": b"\xe2\x80\x8b"+ok+b"\r", "utf8": b"\xff"+ok+b"\r",
+                        "quotes": b'"'+ok+b'"\r', "spacing": ok.replace(b" ", b"  ", 1)+b"\r",
+                        "control": b"\x1b[2K"+ok+b"\r",
+                        "backspace": b"x\x7f"+ok+b"\r", "clear": b"wrong\x15"+ok+b"\r",
+                        "multiline": ok+b"\r\nmore\r", "extra": ok+b"\r\r",
+                        "paste_multiline": opening+ok+b"\r\n\r\n"+closing+b"\r",
+                        "paste_control": opening+b"x\x7f"+ok+closing+b"\r",
+                    })
+                    if case.startswith("framed"):
+                        ending = {"framed": b"", "framed_crlf": b"\r\n", "framed_lf": b"\n"}[case]
+                        for chunk in (opening[:2], opening[2:]+ok, ending+closing[:3], closing[3:]):
+                            os.write(terminal, chunk)
+                            time.sleep(.01)
+                        if not select.select([terminal], [], [], 1)[0]:
+                            pytest.fail("No visible paste preview")
+                        output += os.read(terminal, 4096)
+                        if ok not in output.split(b"> ", 1)[-1] or proc.poll() is not None:
+                            pytest.fail("Expected visible confirmation awaiting Return")
+                        os.write(terminal, b"\r")
+                    else:
+                        os.write(terminal, replies[case])
         else:
             pytest.fail("Interactive test exceeded its deadline")
         status = proc.wait(timeout=2)
         assert termios.tcgetattr(terminal)[3] & termios.ECHO
         if b"untrusted-test-marker" in output:
             pytest.fail("Terminal input echoed")
+        if sent and (b"\x1b[?2004h" not in output or b"\x1b[?2004l" not in output):
+            pytest.fail("Terminal paste mode not restored")
         if b"DECISION " not in output:
             pytest.fail("No sanitized terminal decision")
         result = output.split(b"DECISION ")[-1].strip().decode("ascii")
@@ -92,6 +118,8 @@ print('DECISION accepted',flush=True)
             assert status == 1
             raise ConfirmationError(result)
         assert status == 0 and sent
+        if review.phrase.encode() not in output.split(b"> ", 1)[-1]:
+            pytest.fail("Accepted phrase was not visible")
     finally:
         os.close(terminal)
         if proc.poll() is None:
@@ -99,13 +127,25 @@ print('DECISION accepted',flush=True)
             proc.wait(timeout=2)
 
 
-@pytest.mark.parametrize("case", ["exact", "return"])
+@pytest.mark.parametrize("case", ["exact", "return", "crlf", "backspace", "clear",
+                                  "framed", "framed_lf", "framed_crlf"])
 def test_immediate_exact_answer(case):
     tty_answer(synthetic_review(), case)
 
 
 @pytest.mark.parametrize("case,reason", [
     ("invalid", "confirmation_mismatch"),
+    ("case", "confirmation_case_mismatch"),
+    ("nbsp", "confirmation_unicode_whitespace"),
+    ("unicode", "confirmation_invisible_format"),
+    ("utf8", "confirmation_invalid_encoding"),
+    ("quotes", "confirmation_copy_format"),
+    ("spacing", "confirmation_spacing"),
+    ("control", "confirmation_terminal_sequence"),
+    ("multiline", "confirmation_multiline"),
+    ("extra", "confirmation_multiline"),
+    ("paste_multiline", "confirmation_multiline"),
+    ("paste_control", "confirmation_paste_format"),
     ("leading", "confirmation_edge_whitespace"),
     ("trailing", "confirmation_edge_whitespace"),
     ("wrong_job", "confirmation_job_mismatch"),
