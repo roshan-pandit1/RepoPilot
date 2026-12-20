@@ -6244,3 +6244,13 @@ failed attempts and reproduction details are in
 ## Lightweight local report profile
 
 Publisher verification, the separate host admission threshold, synthetic fixture budgets and the pending guest qualification are recorded in [Lightweight local report qualification](lightweight-local-report.md).
+
+## Groq interactive confirmation
+
+The focused offline run passed 35 tests on disposable PostgreSQL with private Redis and external egress denied. Run the managed test harness with `tests/test_groq_confirmation.py`, `tests/test_groq_worker_launcher.py` and these nodes of `tests/test_groq_reports.py`:
+
+- `test_groq_delivery[interactive]` and `test_groq_delivery[exact_function]`
+- `test_groq_rejected_approvals_and_limits`
+- `test_only_matching_private_review_can_bind_worker_key`
+
+The interactive case uses a foreground pseudo-terminal and controlled responses. Rejected decisions leave the job held. One valid decision yields one consumed approval, one processed outbox, one worker claim and one simulated report across two deliveries. Enrollment sync remains unchanged. These checks make no claim about live provider execution. See [Groq operator safeguards](groq-managed-reports.md#authorized-service).

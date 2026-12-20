@@ -297,7 +297,7 @@ def test_batch_denied_before_disclosing_even_with_zero_count_fee(case_id, client
         assert db.scalar(select(InvestigationUsageReservation)) is None
 
 
-def deliver_twice(factory, job, receipts):
+def deliver_twice(factory, job, receipts, *, scoped=False):
     from celery.contrib.testing.worker import start_worker
     from celery.signals import task_postrun
     from redis import Redis
@@ -317,9 +317,23 @@ def deliver_twice(factory, job, receipts):
     assert redis.llen('celery') == 0
 
     # Enrollment also schedules a repository sync. Only the report may reach this broker.
-    sync_jobs = []
-    dispatch_once(factory, publish_sync=sync_jobs.append)
-    assert len(sync_jobs) == 1
+    if scoped:
+        from app.domain.models import SyncJob
+        from evaluation.groq_confirmation import dispatch_approved_report
+
+        def pending_sync():
+            with factory() as db:
+                return db.execute(select(SyncJob.id, SyncJob.status, SyncJob.attempts, SyncJob.next_dispatch_at)).one()
+
+        original = pending_sync()
+        assert original.status == 'pending' and original.attempts == 0
+        dispatch_approved_report(factory, job, lambda key: generate_mock_report.apply_async(
+            args=[key], task_id=key, retry=False))
+        assert pending_sync() == original
+    else:
+        sync_jobs = []
+        dispatch_once(factory, publish_sync=sync_jobs.append)
+        assert len(sync_jobs) == 1
     assert redis.llen('celery') == 1
     message = json.loads(redis.lindex('celery', 0))
     assert message['headers']['id'] == job and message['headers']['task'] == generate_mock_report.name

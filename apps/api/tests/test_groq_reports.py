@@ -121,7 +121,7 @@ def test_groq_rejected_approvals_and_limits(client, factory, github_auth, monkey
         assert db.scalar(select(InvestigationReportOutbox)) is None
 
 
-@pytest.mark.parametrize('case_id', ['exact_function', 'ambiguous', 'no_evidence', 'provider_error',
+@pytest.mark.parametrize('case_id', ['interactive', 'exact_function', 'ambiguous', 'no_evidence', 'provider_error',
                                      'invalid_citation', 'expired', 'revoked', 'evidence_changed', 'missing'])
 def test_groq_delivery(case_id, client, factory, github_auth, monkeypatch, tmp_path, execution_metadata):
     if not os.environ.get('REPOPILOT_MANAGED_REDIS_SOCKET'):
@@ -132,7 +132,41 @@ def test_groq_delivery(case_id, client, factory, github_auth, monkeypatch, tmp_p
     folder = tmp_path / case
     folder.mkdir(mode=0o700)
     write_private(folder, body, review)
-    approval = release_groq(factory, **args)
+    interactive = case_id == 'interactive'
+    if interactive:
+        from dataclasses import replace
+        from evaluation.groq_confirmation import ConfirmationError, Review, dispatch_approved_report
+        from test_groq_confirmation import synthetic_review, tty_answer
+        from redis import Redis
+
+        assert 'GROQ_API_KEY' not in os.environ and args['simulated'] is True
+        pending = Review(job, args['request_sha256'], args['manifest_sha256'],
+                         synthetic_review().fingerprint, args['expires_at'])
+
+        def approve(answer, current):
+            tty_answer(pending, answer)
+            pending.revalidate(current)
+            return release_groq(factory, **args)
+
+        for answer, current, reason in [
+            ('invalid', pending, 'confirmation_mismatch'),
+            ('wrong_job', pending, 'confirmation_job_mismatch'),
+            ('exact', replace(pending, fingerprint='0' * 64), 'credential_binding_changed'),
+        ]:
+            with pytest.raises(ConfirmationError, match=reason):
+                approve(answer, current)
+        with pytest.raises(ConfirmationError, match='job_not_ready'):
+            dispatch_approved_report(factory, job, lambda _: pytest.fail('unauthorized dispatch'))
+        with factory() as db:
+            assert db.get(InvestigationReportJob, job).status == 'held'
+            assert db.scalar(select(InvestigationExecutorApproval)) is None
+            assert db.scalar(select(InvestigationReportOutbox)) is None
+            assert db.scalar(select(InvestigationUsageReservation)) is None
+        with Redis(unix_socket_path=os.environ['REPOPILOT_MANAGED_REDIS_SOCKET'], socket_timeout=2) as broker:
+            assert broker.llen('celery') == 0
+        approval = approve('exact', pending)
+    else:
+        approval = release_groq(factory, **args)
     with pytest.raises(ModelError, match='approval_invalid'):
         release_groq(factory, **args)
     calls, deliveries = [], []
@@ -181,7 +215,16 @@ def test_groq_delivery(case_id, client, factory, github_auth, monkeypatch, tmp_p
             db.delete(db.get(InvestigationExecutorApproval, approval))
     if case_id == 'revoked':
         github_auth.repositories = lambda *args: []
-    deliver_twice(factory, job, deliveries)
+    deliver_twice(factory, job, deliveries, scoped=interactive)
+    if interactive:
+        with factory() as db:
+            used = db.scalars(select(InvestigationExecutorApproval)).one()
+            assert used.id == approval and used.state == 'consumed' and used.consumed_at is not None
+            event = db.scalars(select(InvestigationReportOutbox)).one()
+            assert event.job_id == job and event.status == 'processed' and event.attempts == 1
+            assert db.scalars(select(InvestigationUsageReservation)).one().job_id == job
+        with pytest.raises(ConfirmationError, match='job_not_ready'):
+            dispatch_approved_report(factory, job, lambda _: pytest.fail('duplicate dispatch'))
     sent = case_id not in ('expired', 'revoked', 'evidence_changed', 'missing')
     assert deliveries == ['SUCCESS', 'SUCCESS']
     assert calls == (['/openai/v1/chat/completions'] if sent else [])
@@ -200,7 +243,7 @@ def test_groq_delivery(case_id, client, factory, github_auth, monkeypatch, tmp_p
         else:
             assert usage.model == GROQ_MODEL and usage.mode == 'simulated' and usage.reserved_microusd == 0
             assert usage.state == ('uncertain' if case_id == 'provider_error' else 'known')
-        if case_id != case:
+        if case_id != case and not interactive:
             assert task.status in ('failed', 'cancelled') and db.scalar(select(InvestigationRealReport)) is None
             if case_id == 'provider_error':
                 assert task.error_code == 'model_billing_unknown'
