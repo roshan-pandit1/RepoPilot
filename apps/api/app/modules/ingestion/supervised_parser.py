@@ -353,7 +353,10 @@ def _execute(request: dict, source: bytes, *, timeout: float) -> Outcome:
     if not isolation_available():
         return Outcome(Status.ISOLATION_UNAVAILABLE)
     try:
-        temporary = tempfile.TemporaryDirectory(prefix="repopilot-parser-prototype-", dir="/private/tmp")
+        temporary = tempfile.TemporaryDirectory(
+            prefix="repopilot-parser-prototype-",
+            dir="/private/tmp" if os.path.isdir("/private/tmp") else "/tmp",
+        )
     except OSError:
         return Outcome(Status.INITIALIZATION_FAILED)
     try:

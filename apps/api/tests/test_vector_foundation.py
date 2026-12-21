@@ -89,7 +89,7 @@ def test_coderank_revisions_and_tokenizer_hash_are_bound_to_contract(tmp_path):
 
 
 def test_coderank_cls_pooling_and_documented_graph_signature():
-    import numpy as np
+    np = pytest.importorskip("numpy")
 
     spec = MODELS["nomic-ai/CodeRankEmbed"]
     hidden = np.zeros((1, 2, 768), dtype=np.float32)

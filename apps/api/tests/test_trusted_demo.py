@@ -9,6 +9,10 @@ from app.modules.patches.validation import PatchError
 
 DEFAULT_EVIDENCE = Path.home() / "Library/Application Support/RepoPilot/toolchains/p9-final-39f65ce2a574/results.json"
 EVIDENCE = Path(os.environ.get("RP_TRUSTED_DEMO_EVIDENCE", str(DEFAULT_EVIDENCE)))
+pytestmark = pytest.mark.skipif(
+    not EVIDENCE.is_file(),
+    reason="retained trusted demo evidence file not present",
+)
 
 
 def test_retained_actual_evidence_presents_honest_trusted_demo():
