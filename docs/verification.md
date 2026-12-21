@@ -1,5 +1,45 @@
 # Verification record
 
+The [managed report experiment](managed-report-experiment.md) records the provider comparison, synthetic disclosure scope, spending limits and outstanding live execution gates.
+
+## Phase 4B private Groq worker prompt
+
+The rotation follow-up reproduced acceptance of a superseded test credential in a new run and during grant review. Both regression cases failed before the guard. The focused macOS launcher suite then passed 14 tests, including rejection of a retired run, old key and missing or altered history. A different disposable key bound successfully through the hidden prompt. These checks made no external calls.
+
+From `apps/api`, `python -B -m pytest -q tests/test_groq_worker_launcher.py` passed nine focused checks on macOS. Disposable strings and a pseudo-terminal exercised the solo worker's offline binding, hidden input with shell tracing initially enabled, refusal to replace the fingerprint, interrupt handling, restoration of terminal echo and rejection of redirected input. Tests also cover review mismatches, privacy, free-only checks and environment cleanup on error. Ruff and the zsh syntax check passed. No actual credential, approved delivery, provider authentication or inference was tested here. The [operator instructions](groq-managed-reports.md#worker-credential) require a separate release.
+
+## Phase 4B controlled Groq reports on schema 0029
+
+See [the provider contract and worker instructions](groq-managed-reports.md). The experiment is restricted to the frozen synthetic fixtures. No external generation, account probe, paid capability or token-count request was authorized or exercised.
+
+- The Redis integration dispatched the report through the real outbox and a solo Celery test worker. The HTTP provider was controlled. Injecting a duplicate message produced a single send and at most one persisted report. All three fixture paths ran. Negative coverage includes revoked access, missing and expired approvals, changed evidence, invalid citations and a provider 429.
+- The macOS WebKit qualification used a standalone Next.js build and loopback FastAPI. Synthetic OAuth retained state, session and CSRF checks. The browser selected an existing synthetic investigation and submitted its report, observed the held state and reopened the controlled response with a commit-pinned citation after reload. A separate 429 run reopened the error without a report. The fixture supplied synthetic evidence and the operator released through the internal approval function. These tests cover the report workflow. The reduced fixture also returned 503 for readiness and PR review listing, so they cannot qualify those services.
+- The first browser POST failed with 404 because Next.js supplied a zero-byte request stream. A proxy regression now covers both the empty stream and the disabled command gate. A second regression caught the JSON Schema converter removing the required hypothesis title. The controlled response now has to match the declared property set.
+- Disposable PostgreSQL and SQLite exercised a fresh migration and an upgrade through 0028 to 0029 with Alembic drift checks. The PostgreSQL execution gate also rejects the old schema. No protected or historical data was used.
+- On Node 24.18.0, the locked offline installation, 135 web tests, TypeScript, ESLint and the production webpack build passed. Both final browser runs passed.
+- After a run ended without a final test report, a fresh run on isolated PostgreSQL 16.16 and a private Redis socket completed with 2,017 passed, 56 opt-in skips, zero errors or failures and one Alembic configuration deprecation warning. The skipped groups require separate recovery, constraint, retrieval, model, parser, trusted-host or sandbox fixtures. All Groq tests ran. Ruff and the staged whitespace check passed.
+
+## Offline managed batch qualification on schema 0028
+
+The [project worksheet](managed-project-evidence.template.md) and [budget analysis](managed-report-experiment.md#preliminary-project-review-and-proposed-020-ceiling) are preliminary. Project identity, access, prices, retention and count fees remain unverified. The $0.10 limit remains in force. No dashboard login, external count, inference or charge occurred.
+
+- Disposable PostgreSQL tests used three distinct application-created jobs on a shared synthetic snapshot. Private previews matched all three count projections, request hashes and excerpt hashes. Test identities have no authority outside the fixture.
+- The six batch tests cover rounding, the lower cap, approval expiry, ordering, scope changes, competing transactions, concurrent reuse, uncertainty and transaction rollback. The three-slot arithmetic test substitutes predecessor hashes within that test only. It neither issues approvals for real accounts nor demonstrates actual billing reconciliation. Live grants remain disabled.
+- Initial tests caught an incorrect rounding expectation and a missing database fixture argument. Both were corrected. The full suite on isolated PostgreSQL 16 and a private Redis socket ran with outbound traffic restricted to test targets. The same pytest command documented below passed 1,994 tests with 56 opt-in skips, zero failures, zero errors and the existing Alembic warning. The focused rerun passed all 295 tests across the eleven managed qualification files, including all four managed queue scenarios. Ruff and the staged whitespace check passed. These exercises used controlled responses only. No browser or account operation was performed in this run.
+
+## Managed inference qualification on schema 0028
+
+Controlled only. No external count, inference, project lookup or approval was made. See the [managed experiment contract](managed-report-experiment.md#current-qualification-boundary). Production settings and local inference controls stayed unchanged.
+
+- The final PostgreSQL 16 run used `python -m pytest -p evaluation.phase2d_targets -q --tb=short --show-capture=no -rs --durations=20` with private JUnit and cache paths, marked disposable databases, a private Redis socket and outbound network restrictions. It passed 1,988 of 2,044 collected tests, with 56 skips, zero failures and zero errors. The only warning was Alembic's existing legacy path separator fallback. Ruff and whitespace checks passed.
+- The 56 skips cover 13 optional P17 worker tests, 13 native sandbox tests, 20 separate database opt-ins, three explicitly isolated synthetic tests, three retrieval capture tests, two dedicated parser broker tests, one local model test and one trusted host report fixture. All 289 tests across the ten managed qualification files ran, including PostgreSQL schema, executor, count, pricing, ledger, deadlines and queue delivery.
+- Fresh and upgrade migrations to 0028 passed drift checks. The executor rejected revision 0013, a different target name, a missing state constraint and a same-name foreign key missing ownership columns. PostgreSQL count/send transactions also exercised the catalog check. No historical database participated.
+- The wire bodies for `exact_function`, `ambiguous` and `no_evidence` were 3,316, 3,821 and 2,708 bytes. All three digests matched their saved reviews. Their simulated counts do not verify billable input tokens. Each refused external count authorization with unverified terms and also with a test-only zero fee under the $0.10 cap. No external approval or reservation was created.
+- The authenticated API created one managed selection, job and outbox per controlled fixture. Redis and Celery delivered each report task twice with one provider invocation, one approval consumption and one durable report per success. The empty-evidence case abstained. A controlled HTTP 503 left the full 42,804-microdollar simulated reservation uncertain, with zero reports and no provider retry. No actual expense was incurred.
+- Eight socket tests exercised successful upload, interrupted upload, stalled TLS and headers, trickled, incomplete and oversized bodies and HTTP 503. The final full-duration loopback test sent one empty JSON object and received 147 trickled bytes before returning `model_billing_unknown` after 30.001534 seconds by the caller's monotonic clock. A late validation test prevented persistence. No remote cancellation or billing conclusion follows from cancellation.
+- The isolated WebKit success and error probes each read the persisted report status twice with HTTP 200 through Next.js and FastAPI. The successful report showed a controlled label, summary and pinned citation after refresh. The failure displayed the uncertain outcome after refresh. One concurrent success probe timed out locating the history control and passed on an isolated rerun. The cause remains unresolved. Unrelated readiness and PR-review endpoints returned 503 in this reduced fixture.
+- The first queue probe included an enrollment sync on the broker. The fixture now captures that unrelated publish separately. An oversized HTTP response also exposed unfinished async stream cleanup. The transport now closes nested iterators before shutting down the private event loop. The final HTTP tests treat those warnings as errors.
+
 ## Phase 4A.3 local report preparation
 
 The isolated restored Ollama application, synthetic operator-approval
@@ -6200,3 +6240,27 @@ kernel result remains unexplained; authenticated report transport and
 model-capable isolation remain blocked. Focused counts, sandbox limitations,
 failed attempts and reproduction details are in
 [phase4a8-linux-guest-transport.md](phase4a8-linux-guest-transport.md).
+
+## Lightweight local report profile
+
+Publisher verification, the separate host admission threshold, synthetic fixture budgets and the pending guest qualification are recorded in [Lightweight local report qualification](lightweight-local-report.md).
+
+## Groq interactive confirmation
+
+The focused offline run passed 35 tests on disposable PostgreSQL with private Redis and external egress denied. Run the managed test harness with `tests/test_groq_confirmation.py`, `tests/test_groq_worker_launcher.py` and these nodes of `tests/test_groq_reports.py`:
+
+- `test_groq_delivery[interactive]` and `test_groq_delivery[exact_function]`
+- `test_groq_rejected_approvals_and_limits`
+- `test_only_matching_private_review_can_bind_worker_key`
+
+The interactive case uses a foreground pseudo-terminal and controlled responses. Rejected decisions leave the job held. One valid decision yields one consumed approval, one processed outbox, one worker claim and one simulated report across two deliveries. Enrollment sync remains unchanged. These checks make no claim about live provider execution. See [Groq operator safeguards](groq-managed-reports.md#authorized-service).
+
+### Visible approval prompt on macOS
+
+The focused offline run passed 49 tests with external egress denied, disposable PostgreSQL and private Redis. It selected `tests/test_groq_confirmation.py`, `tests/test_groq_worker_launcher.py` and `tests/test_groq_reports.py::test_groq_delivery[interactive]`. Foreground terminal tests cover visible exact matching, editing, plain line endings, fragmented bracketed paste with a separate Return, and rejection of multiple lines, malformed sequences, encoding errors, whitespace, case changes and wrong jobs. Diagnostics contain fixed categories only. The credential prompt stays hidden. The old generic mismatch record cannot identify the original input.
+
+### Groq draft validation and one-use accounting
+
+The affected PostgreSQL and Redis run passed 172 tests with public egress blocked. The selections were `test_groq_reports.py`, `test_report_model.py`, `test_groq_worker_launcher.py`, `test_investigation_reports.py`, `test_real_report_foundation.py`, `test_managed_synthetic_reports.py` and `test_managed_http_deadline.py` under `apps/api/tests`. The first run exposed an unsupported file-opening argument in the receipt writer. The corrected writer creates an exclusive owner-only file after credential cleanup. The rejection tests preserve the public error codes while keeping provider text out of the receipt.
+
+Two additional controlled WebKit runs exercised the Next.js report submission, held state, queue processing, authenticated history and refresh. One reopened a controlled Groq report with a pinned citation. The other reopened a provider failure without a fallback report. Neither case qualifies a genuine model response.

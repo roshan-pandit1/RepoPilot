@@ -36,7 +36,6 @@ class ReportTransientError(Exception):
 
 def process_report(job_id: str, factory=None, github=None, model=None):
     factory = factory or get_session_factory()
-    github = github or get_github_client()
     lease = str(uuid4())
 
     def terminal(db, task, state, code):
@@ -105,6 +104,29 @@ def process_report(job_id: str, factory=None, github=None, model=None):
         experiment = db.get(InvestigationExperiment, selection.experiment_id) if selection else None
         experiment_id = selection.experiment_id if selection else None
         experiment_mode = experiment.mode if experiment else None
+        groq_selected = bool(experiment and experiment.provider == 'groq')
+        if groq_selected:
+            from app.domain.models import InvestigationExecutorApproval
+            from app.evaluation.experiment_executor import (
+                SYNTHETIC_COMMIT, SYNTHETIC_REPORT_CASES, SYNTHETIC_REPORT_REPOSITORY, SyntheticGitHub)
+            from app.modules.investigation.groq_provider import ROOT
+            settings = get_settings()
+            approval = db.scalar(select(InvestigationExecutorApproval).where(
+                InvestigationExecutorApproval.job_id == task.id))
+            if (settings.app_env != 'test' or settings.investigation_provider != 'groq'
+                    or settings.investigation_experiment_id != experiment_id
+                    or not approval or approval.provider != 'groq' or approval.mode != experiment_mode
+                    or approval.state != 'ready' or utc(approval.expires_at) <= now()
+                    or approval.experiment_id != experiment_id or approval.fixture_id not in SYNTHETIC_REPORT_CASES
+                    or approval.snapshot_id != snapshot.id or approval.tenant_id != task.tenant_id
+                    or (repo_id, repo_name, installation_id, identity.github_id, commit)
+                    != (902, SYNTHETIC_REPORT_REPOSITORY, 901, 77, SYNTHETIC_COMMIT)
+                    or isinstance(github, HttpGitHubClient)
+                    or (experiment_mode == 'actual' and github is not None)):
+                terminal(db, task, 'failed', 'approval_invalid')
+                return
+            if github is None:
+                github = SyntheticGitHub(ROOT, settings.github_app_id, fixture_id=approval.fixture_id)
         issue_id, issue_number, updated = parent.issue_id, parent.issue_number, utc(parent.issue_updated_at)
         task.attempts += 1
         task.status, task.lease_token = 'running', lease
@@ -126,6 +148,14 @@ def process_report(job_id: str, factory=None, github=None, model=None):
                     state, code = 'failed', 'attempts_exhausted'
                 terminal(db, task, state, code)
 
+    def transient(code):
+        # Groq is one-shot even when delivery or the provider outcome is uncertain.
+        fail('failed' if groq_selected else 'queued', code)
+        if not groq_selected:
+            raise ReportTransientError(code) from None
+
+    if github is None:
+        github = get_github_client()
     source = IssueContextClient(get_settings().issue_context_max_requests) if type(github) is HttpGitHubClient else github
 
     def check_remote():
@@ -162,7 +192,20 @@ def process_report(job_id: str, factory=None, github=None, model=None):
         return parent, snapshot
 
     try:
-        if real_selected:
+        if groq_selected:
+            from app.modules.investigation.groq_provider import GroqInvestigationModel
+            settings = get_settings()
+            if (settings.app_env != 'test' or settings.investigation_provider != 'groq'
+                    or settings.investigation_experiment_id != experiment_id
+                    or settings.investigation_paid_background_enabled
+                    or settings.investigation_real_enabled != (experiment_mode == 'actual')
+                    or experiment_mode == 'actual' and model is not None):
+                raise ModelError('model_not_enabled')
+            if model is None and experiment_mode == 'actual':
+                model = GroqInvestigationModel()
+            if type(model) is not GroqInvestigationModel:
+                raise ModelError('model_not_enabled')
+        elif real_selected:
             from app.modules.investigation.openai_provider import OpenAIInvestigationModel
             from app.evaluation.experiment_executor import ApprovedLiveModel
             from app.modules.investigation.reporting_config import real_executor_enabled
@@ -241,8 +284,17 @@ def process_report(job_id: str, factory=None, github=None, model=None):
             from app.modules.investigation.controlled_report import worker_model
             from app.modules.investigation.ollama_report_provider import _payload, fit_local_context
             from app.modules.investigation.report_model import model_request
-            fitted, _, _ = fit_local_context(model_request(package))
-            frozen_request, _ = _payload(fitted)
+            from app.core.report_profiles import profile_for
+            if not isinstance(controlled_identity, dict):
+                raise ModelError('model_not_enabled')
+            try:
+                selected_profile = profile_for(controlled_identity.get('model', ''))
+            except ValueError:
+                raise ModelError('model_not_enabled') from None
+            if controlled_identity.get('model_sha256') != selected_profile.manifest:
+                raise ModelError('model_not_enabled')
+            fitted, _, _ = fit_local_context(model_request(package), model=selected_profile.model)
+            frozen_request, _ = _payload(fitted, selected_profile.model)
             model = worker_model(settings, factory, controlled_task, controlled_identity, frozen_request)
         try:
             if real_selected:
@@ -275,8 +327,7 @@ def process_report(job_id: str, factory=None, github=None, model=None):
         if str(exc) == 'github_not_found':
             fail('cancelled', 'issue_unavailable')
             return
-        fail('queued', 'github_verification_unavailable')
-        raise ReportTransientError('github_verification_unavailable') from None
+        return transient('github_verification_unavailable')
     except HTTPException as exc:
         if exc.status_code in (403, 404):
             fail('cancelled', 'repository_unavailable')
@@ -284,14 +335,11 @@ def process_report(job_id: str, factory=None, github=None, model=None):
         if exc.status_code == 502:
             fail('failed', 'issue_unavailable')
             return
-        fail('queued', 'github_verification_unavailable')
-        raise ReportTransientError('github_verification_unavailable') from None
+        return transient('github_verification_unavailable')
     except ModelUnavailable:
-        fail('queued', 'model_unavailable')
-        raise ReportTransientError('model_unavailable') from None
+        return transient('model_unavailable')
     except ModelTimeout:
-        fail('queued', 'model_timeout')
-        raise ReportTransientError('model_timeout') from None
+        return transient('model_timeout')
     except ModelError as exc:
         code = str(exc)
         if code in {'authorization_revoked', 'count_access_denied', 'issue_unavailable', 'issue_changed', 'evidence_unavailable'}:
@@ -303,14 +351,12 @@ def process_report(job_id: str, factory=None, github=None, model=None):
                 'model_billing_unknown', 'model_refused', 'model_incomplete',
                 'budget_exhausted', 'budget_unavailable', 'pricing_unverified', 'stale_worker',
                 'count_approval_invalid', 'count_limit_exceeded', 'count_pricing_unverified',
-                'count_not_enabled', 'count_state_unavailable', 'count_billing_unknown'} else 'model_failed')
+                'approval_invalid', 'count_not_enabled', 'count_state_unavailable', 'count_billing_unknown'} else 'model_failed')
         return
     except SoftTimeLimitExceeded:
-        fail('queued', 'worker_timeout')
-        raise ReportTransientError('worker_timeout') from None
+        return transient('worker_timeout')
     except OperationalError:
-        fail('queued', 'database_temporarily_unavailable')
-        raise ReportTransientError('database_temporarily_unavailable') from None
+        return transient('database_temporarily_unavailable')
 
     with factory.begin() as db:
         task = db.scalar(select(InvestigationReportJob).where(InvestigationReportJob.id == job_id).with_for_update())
@@ -373,7 +419,9 @@ def process_report(job_id: str, factory=None, github=None, model=None):
                 'omitted_evidence_ids': list(usage.omitted_evidence_ids),
             }
             if controlled_selected:
-                context_metadata['execution_mode'] = 'controlled'
+                from app.modules.patches.inference_ledger import REASONING_VERSION
+                if controlled_identity['version'] != REASONING_VERSION or controlled_identity['response_kind'] == 'controlled':
+                    context_metadata['execution_mode'] = 'controlled'
         report_values = dict(id=str(uuid4()), report_job_id=job_id, investigation_id=parent_id,
             snapshot_id=snapshot_id, repository_id=repo_id, tenant_id=identity.tenant_id, commit_sha=commit,
             provider=model.provider, model=model.model, payload=draft, input_tokens=usage.input_tokens,

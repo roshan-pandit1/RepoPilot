@@ -121,3 +121,14 @@ def test_preexisting_disclosure_manifest_is_not_reusable(tmp_path):
     write_private(private, payload, old)
     with network_fence(0), pytest.raises(ValueError, match='review_mismatch'):
         read_private(private, ROOT, experiment_id=manifest['experiment_id'], job_id=manifest['report_job_id'])
+
+
+def test_all_three_synthetic_allowances_include_cache_writes_reasoning_stress_and_counts():
+    from app.modules.investigation.usage_ledger import require_synthetic_budget, synthetic_batch_bound
+    assert upper_cost(4096, 1024) == 42_804
+    assert synthetic_batch_bound(0) == 155_379
+    assert synthetic_batch_bound(1000) == 159_009
+    with pytest.raises(ModelError, match='count_pricing_unverified'):
+        require_synthetic_budget(None)
+    with pytest.raises(ModelError, match='budget_exhausted'):
+        require_synthetic_budget(0)

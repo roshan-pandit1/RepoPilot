@@ -13,11 +13,12 @@ from sqlalchemy import select
 from app.domain.models import (AuthSession, Installation, InvestigationExecutorApproval, InvestigationExperiment,
     InvestigationProviderTokenCount, InvestigationReportJob, InvestigationTokenCount, Membership, Repository, now)
 from app.evaluation.experiment_executor import (_NETWORK_FENCE_LOCK, canonical, canonical_id,
-    digest, isolated_port, prepare_review, read_private, require_fake_configuration)
+    digest, isolated_port, is_frozen_review, prepare_review, read_private, require_fake_configuration,
+    SYNTHETIC_INPUT_LIMIT, SYNTHETIC_OUTPUT_LIMIT)
 from app.evaluation.provider_harness import CASE_ID, COMMIT, network_fence
 from app.modules.auth.session import utc
 from app.modules.github.guards import installation_guard, repository_guard
-from app.modules.investigation.openai_provider import MAX_REQUEST_BYTES, strict_schema
+from app.modules.investigation.openai_provider import MAX_REQUEST_BYTES, REQUEST_DEADLINE_SECONDS, send_once, strict_schema
 from app.modules.investigation.report_model import ModelError
 from app.modules.investigation.usage_ledger import (INPUT_WINDOW, MODEL, OUTPUT_LIMIT, PRICING_POLICY,
     VerifiedCountFee, _usage_totals, experiment_is_eligible, require_stress_capacity,
@@ -47,7 +48,7 @@ def provider_identity(kind, value):
 
 def count_projection(generation):
     """Project only the reviewed text-only Responses request into the count contract."""
-    expected = {'model', 'instructions', 'input', 'text', 'max_output_tokens', 'service_tier',
+    expected = {'model', 'instructions', 'input', 'text', 'reasoning', 'max_output_tokens', 'service_tier',
                 'prompt_cache_options', 'store', 'truncation'}
     if (type(generation) is not dict or set(generation) != expected
             or len(canonical(generation)) > MAX_REQUEST_BYTES or generation['model'] != MODEL
@@ -58,7 +59,8 @@ def count_projection(generation):
             or generation['input'][0]['role'] != 'user' or type(generation['input'][0]['content']) is not str
             or generation['text'] != {'format': {'type': 'json_schema', 'name': 'investigation_report',
                                                   'strict': True, 'schema': strict_schema()}}
-            or type(generation['max_output_tokens']) is not int or generation['max_output_tokens'] != OUTPUT_LIMIT
+            or type(generation['max_output_tokens']) is not int or generation['max_output_tokens'] not in (OUTPUT_LIMIT, SYNTHETIC_OUTPUT_LIMIT)
+            or generation['reasoning'] != {'effort': 'low'}
             or generation['service_tier'] != 'default' or generation['prompt_cache_options'] != {'ttl': '30m'}
             or generation['store'] is not False or generation['truncation'] != 'disabled'):
         raise ModelError('count_input_invalid')
@@ -66,7 +68,7 @@ def count_projection(generation):
         raise ModelError('count_input_invalid')
     # The count reference lists these common fields. Generation-only settings remain
     # bound by the full generation hash; equivalence of their billing effect is unverified.
-    return {key: generation[key] for key in ('model', 'instructions', 'input', 'text', 'truncation')}
+    return {key: generation[key] for key in ('model', 'instructions', 'input', 'text', 'reasoning', 'truncation')}
 
 
 def _lock_access(db, job_id, tenant_id):
@@ -136,21 +138,30 @@ def _provider_fee_terms(account, project):
     return terms
 
 
-def _check_provider_identity(row, job, exp, generation, manifest, projection, account, project, snapshot_id, terms):
+def _matches_scope(manifest, exp, allowance):
+    if is_frozen_review(manifest):
+        return (exp.max_input_tokens == allowance == SYNTHETIC_INPUT_LIMIT
+                and exp.max_output_tokens == SYNTHETIC_OUTPUT_LIMIT)
+    return (manifest.get('fixture_id') == CASE_ID and manifest.get('source_commit') == COMMIT
+            and exp.max_input_tokens == INPUT_WINDOW and exp.max_output_tokens == OUTPUT_LIMIT)
+
+
+def _check_provider_identity(row, job, exp, generation, manifest, projection, account, project, snapshot_id, terms, *, db=None):
     """Validate immutable authorization fields for a provider count."""
     if (not row or getattr(row, 'origin', None) != 'external'
             or row.job_id != job.id or row.experiment_id != exp.id
             or not experiment_is_eligible(exp, job.tenant_id, actual=True)
-            or exp.max_requests != 1 or exp.max_concurrent != 1 or exp.max_output_tokens != OUTPUT_LIMIT
+            or exp.max_requests != 1 or exp.max_concurrent != 1 or exp.max_output_tokens != generation['max_output_tokens']
             or exp.budget_microusd > 10_000_000 or exp.investigation_budget_microusd > 6_000_000
             or row.tenant_id != job.tenant_id or exp.tenant_id != job.tenant_id
             or row.investigation_id != job.investigation_id or row.repository_id != job.repository_id
             or row.snapshot_id != job.snapshot_id or row.snapshot_id != snapshot_id
-            or row.source_commit != COMMIT or row.fixture_id != CASE_ID
+            or not _matches_scope(manifest, exp, row.max_input_tokens)
+            or row.source_commit != manifest['source_commit'] or row.fixture_id != manifest['fixture_id']
             or row.provider != 'openai' or row.model != MODEL or row.pricing_policy != PRICING_POLICY
             or row.fee_policy != terms.policy or row.fee_reserved_microusd != terms.bound_microusd
             or row.service_tier != 'default' or row.cache_ttl != '30m'
-            or row.max_output_tokens != OUTPUT_LIMIT or type(row.max_input_tokens) is not int
+            or row.max_output_tokens != exp.max_output_tokens or type(row.max_input_tokens) is not int
             or not 1 <= row.max_input_tokens <= MAX_PROVIDER_INPUT_ALLOWANCE
             or row.account_sha256 != provider_identity('account', account)
             or row.project_sha256 != provider_identity('project', project)
@@ -160,15 +171,22 @@ def _check_provider_identity(row, job, exp, generation, manifest, projection, ac
             or row.generation_sha256 != digest(canonical(generation))
             or row.count_sha256 != digest(canonical(projection))
             or row.manifest_sha256 != digest(canonical(manifest))
-            or row.binding_sha256 != digest(canonical(_provider_binding(row)))
+            or (not is_frozen_review(manifest) and row.binding_sha256 != digest(canonical(_provider_binding(row))))
             or row.consumed_at is not None or row.generation_approval_id is not None):
         raise ModelError('count_approval_invalid')
+    if is_frozen_review(manifest):
+        from app.evaluation.managed_batch import lock_batch
+        if db is None:
+            raise ModelError('count_approval_invalid')
+        lock_batch(db, row)
     return row
 
 
-def _check_provider_binding(row, job, exp, generation, manifest, projection, account, project, snapshot_id, terms):
+def _check_provider_binding(row, job, exp, generation, manifest, projection, account, project, snapshot_id, terms, *, db=None):
     """Validate external-only provenance. This does not make a provider request."""
-    _check_provider_identity(row, job, exp, generation, manifest, projection, account, project, snapshot_id, terms)
+    _check_provider_identity(row, job, exp, generation, manifest, projection, account, project, snapshot_id, terms, db=db)
+    if is_frozen_review(manifest) and row.fee_state != 'known':
+        raise ModelError('count_billing_unknown')
     if (row.status != 'verified' or not row.created_at or not row.sent_at or not row.completed_at
             or utc(row.sent_at) < utc(row.created_at) or utc(row.completed_at) < utc(row.sent_at)
             or utc(row.completed_at) > now()
@@ -194,7 +212,7 @@ def validate_locked_provider_count(db, *, count_id, job, exp, generation, manife
             or db.get(InvestigationExecutorApproval, count_id) is not None):
         raise ModelError('count_approval_invalid')
     return _check_provider_binding(row, job, exp, generation, manifest, count_projection(generation),
-                                   account, project, snapshot_id, terms)
+                                   account, project, snapshot_id, terms, db=db)
 
 
 def record_provider_count_approval(factory, root, *, job_id, experiment_id, tenant_id, account, project,
@@ -226,12 +244,11 @@ def record_provider_count_approval(factory, root, *, job_id, experiment_id, tena
                 db, factory, root, job_id=job_id, experiment_id=experiment_id, tenant_id=tenant_id)
             if (reviewed != generation or reviewed_manifest != manifest
                     or not experiment_is_eligible(exp, tenant_id)
-                    or exp.max_requests != 1 or exp.max_concurrent != 1 or exp.max_output_tokens != OUTPUT_LIMIT
+                    or exp.max_requests != 1 or exp.max_concurrent != 1 or exp.max_output_tokens != generation['max_output_tokens']
                     or exp.budget_microusd > 10_000_000 or exp.investigation_budget_microusd > 6_000_000
                     or digest(canonical(generation)) != generation_sha256
                     or digest(canonical(manifest)) != manifest_sha256 or utc(expires_at) > utc(exp.expires_at)
-                    or utc(expires_at) > utc(session.expires_at) or manifest['fixture_id'] != CASE_ID
-                    or manifest['source_commit'] != COMMIT
+                    or utc(expires_at) > utc(session.expires_at) or not _matches_scope(manifest, exp, max_input_tokens)
                     or db.scalar(select(InvestigationTokenCount.id).where(
                         (InvestigationTokenCount.job_id == job_id) | (InvestigationTokenCount.experiment_id == experiment_id)))
                     or db.scalar(select(InvestigationProviderTokenCount.id).where(
@@ -242,7 +259,7 @@ def record_provider_count_approval(factory, root, *, job_id, experiment_id, tena
                         | (InvestigationExecutorApproval.experiment_id == experiment_id)))):
                 raise ModelError('count_approval_invalid')
             total, per_job, active, requests = _usage_totals(db, experiment_id, job.investigation_id)
-            generation_bound = upper_cost(INPUT_WINDOW, OUTPUT_LIMIT)
+            generation_bound = upper_cost(exp.max_input_tokens, exp.max_output_tokens)
             combined = generation_bound + terms.bound_microusd
             require_stress_capacity(combined, exp.investigation_budget_microusd, exp.budget_microusd)
             if (total + combined > exp.budget_microusd or per_job + combined > exp.investigation_budget_microusd
@@ -250,15 +267,19 @@ def record_provider_count_approval(factory, root, *, job_id, experiment_id, tena
                 raise ModelError('budget_exhausted')
             row = InvestigationProviderTokenCount(id=str(uuid4()), job_id=job_id, experiment_id=experiment_id,
                 investigation_id=job.investigation_id, snapshot_id=job.snapshot_id, repository_id=job.repository_id,
-                tenant_id=tenant_id, source_commit=COMMIT, fixture_id=CASE_ID, origin='external', provider='openai',
+                tenant_id=tenant_id, source_commit=manifest['source_commit'], fixture_id=manifest['fixture_id'], origin='external', provider='openai',
                 model=MODEL, account_sha256=provider_identity('account', account),
                 project_sha256=provider_identity('project', project), generation_sha256=generation_sha256,
                 count_sha256=digest(canonical(projection)), manifest_sha256=manifest_sha256, binding_sha256='',
                 pricing_policy=PRICING_POLICY, fee_policy=terms.policy, service_tier='default', cache_ttl='30m',
-                max_input_tokens=max_input_tokens, max_output_tokens=OUTPUT_LIMIT, status='pending',
+                max_input_tokens=max_input_tokens, max_output_tokens=exp.max_output_tokens, status='pending',
                 fee_state='reserved', fee_reserved_microusd=terms.bound_microusd,
                 created_at=now(), expires_at=expires_at)
-            row.binding_sha256 = digest(canonical(_provider_binding(row)))
+            if is_frozen_review(manifest):
+                from app.evaluation.managed_batch import lock_batch
+                lock_batch(db, row, registering=True)
+            else:
+                row.binding_sha256 = digest(canonical(_provider_binding(row)))
             # Count authorization is distinct from a generation approval.
             exp.mode = 'actual'
             db.add(row)
@@ -328,7 +349,7 @@ def run_provider_count(factory, root, *, count_id, job_id, experiment_id, tenant
         projection = count_projection(generation)
         row = db.scalar(select(InvestigationProviderTokenCount).where(
             InvestigationProviderTokenCount.id == count_id).with_for_update())
-        _check_provider_identity(row, job, exp, generation, manifest, projection, account, project, snapshot_id, terms)
+        _check_provider_identity(row, job, exp, generation, manifest, projection, account, project, snapshot_id, terms, db=db)
         if (row.status != 'pending' or row.fee_state != 'reserved'
                 or db.get(InvestigationExecutorApproval, count_id) is not None
                 or db.scalar(select(InvestigationExecutorApproval.id).where(
@@ -339,24 +360,20 @@ def run_provider_count(factory, root, *, count_id, job_id, experiment_id, tenant
                     (InvestigationTokenCount.job_id == job.id) | (InvestigationTokenCount.experiment_id == exp.id)))):
             raise ModelError('count_approval_invalid')
         total, per_job, active, requests = _usage_totals(db, experiment_id, job.investigation_id)
-        generation_bound = upper_cost(INPUT_WINDOW, OUTPUT_LIMIT)
+        generation_bound = upper_cost(exp.max_input_tokens, exp.max_output_tokens)
         require_stress_capacity(generation_bound + row.fee_reserved_microusd,
                                 exp.investigation_budget_microusd, exp.budget_microusd)
         if (total + generation_bound > exp.budget_microusd
                 or per_job + generation_bound > exp.investigation_budget_microusd or active or requests):
             raise ModelError('budget_exhausted')
+        from app.evaluation.execution_schema import require_execution_schema
+        require_execution_schema(db.connection(), db.bind.url.database)
         row.status, row.sent_at = 'sent', now()
         payload = canonical(projection)
     # No database transaction or lock is held during network work. Current pricing
     # remains unverified, so this block cannot be reached in this checkpoint.
     try:
-        deadline = time.monotonic() + 30
-        with httpx.Client(timeout=httpx.Timeout(10), trust_env=False, follow_redirects=False) as client:
-            with client.stream('POST', COUNT_ENDPOINT, content=payload,
-                    headers={'Authorization': 'Bearer ' + api_key, 'Content-Type': 'application/json',
-                             'OpenAI-Organization': account, 'OpenAI-Project': project,
-                             'X-Client-Request-Id': count_id}) as response:
-                count = _read_count_response(response, deadline=deadline)
+        count = _send_count(payload, count_id=count_id, account=account, project=project, api_key=api_key)
     except BaseException as exc:
         try:
             _provider_count_uncertain(factory, count_id)
@@ -375,7 +392,7 @@ def run_provider_count(factory, root, *, count_id, job_id, experiment_id, tenant
             row = db.scalar(select(InvestigationProviderTokenCount).where(
                 InvestigationProviderTokenCount.id == count_id).with_for_update())
             _check_provider_identity(row, job, exp, generation, manifest, count_projection(generation),
-                                     account, project, snapshot_id, _provider_fee_terms(account, project))
+                                     account, project, snapshot_id, _provider_fee_terms(account, project), db=db)
             if row.status != 'sent' or row.fee_state != 'reserved':
                 raise ModelError('count_approval_invalid')
             row.status, row.completed_at, row.input_tokens, row.fee_state = 'verified', now(), count, 'uncertain'
@@ -422,8 +439,7 @@ def create_fake_count_approval(factory, root, *, job_id, experiment_id, tenant_i
                 db, factory, root, job_id=job_id, experiment_id=experiment_id, tenant_id=tenant_id)
             if (reviewed != generation or reviewed_manifest != manifest or digest(canonical(generation)) != generation_sha256
                     or digest(canonical(manifest)) != manifest_sha256 or utc(expires_at) > utc(exp.expires_at)
-                    or utc(expires_at) > utc(session.expires_at) or manifest['fixture_id'] != CASE_ID
-                    or manifest['source_commit'] != COMMIT):
+                    or utc(expires_at) > utc(session.expires_at) or not _matches_scope(manifest, exp, max_input_tokens)):
                 raise ModelError('count_approval_invalid')
             if db.scalar(select(InvestigationTokenCount.id).where(
                     (InvestigationTokenCount.job_id == job_id) | (InvestigationTokenCount.experiment_id == experiment_id))):
@@ -433,11 +449,11 @@ def create_fake_count_approval(factory, root, *, job_id, experiment_id, tenant_i
                 raise ModelError('count_approval_invalid')
             row = InvestigationTokenCount(id=count_id, job_id=job_id, experiment_id=experiment_id,
                 investigation_id=job.investigation_id, snapshot_id=job.snapshot_id, repository_id=job.repository_id,
-                tenant_id=tenant_id, source_commit=COMMIT, fixture_id=CASE_ID, mode='simulated', provider='openai',
+                tenant_id=tenant_id, source_commit=manifest['source_commit'], fixture_id=manifest['fixture_id'], mode='simulated', provider='openai',
                 model=MODEL, account_sha256=account_sha, project_sha256=project_sha,
                 generation_sha256=generation_sha256, count_sha256=digest(canonical(projection)),
                 manifest_sha256=manifest_sha256, binding_sha256='', pricing_policy=PRICING_POLICY,
-                max_output_tokens=OUTPUT_LIMIT, max_input_tokens=max_input_tokens,
+                max_output_tokens=exp.max_output_tokens, max_input_tokens=max_input_tokens,
                 status='ready', created_at=now(), expires_at=expires_at)
             row.binding_sha256 = digest(canonical(_binding(row)))
             db.add(row)
@@ -449,9 +465,10 @@ def _validate_binding(row, job, exp, generation, manifest, projection, account, 
     if (not row or row.job_id != job.id or row.experiment_id != exp.id or row.tenant_id != job.tenant_id
             or row.investigation_id != job.investigation_id or row.repository_id != job.repository_id
             or row.snapshot_id != job.snapshot_id or row.snapshot_id != expected_snapshot
-            or row.source_commit != COMMIT or row.fixture_id != CASE_ID or row.mode != 'simulated'
+            or not _matches_scope(manifest, exp, row.max_input_tokens)
+            or row.source_commit != manifest['source_commit'] or row.fixture_id != manifest['fixture_id'] or row.mode != 'simulated'
             or row.provider != 'openai' or row.model != MODEL or row.pricing_policy != PRICING_POLICY
-            or row.max_output_tokens != OUTPUT_LIMIT or row.account_sha256 != _identity('account', account)
+            or row.max_output_tokens != exp.max_output_tokens or row.account_sha256 != _identity('account', account)
             or row.project_sha256 != _identity('project', project) or row.invalidated_at is not None
             or utc(row.expires_at) <= now() or row.generation_sha256 != digest(canonical(generation))
             or row.count_sha256 != digest(canonical(projection)) or row.manifest_sha256 != digest(canonical(manifest))
@@ -516,22 +533,23 @@ def _unique_pairs(pairs):
     return result
 
 
-def _read_count_response(response, *, deadline):
-    if response.status_code != 200:
-        raise ValueError('count_http_error')
-    raw = bytearray()
-    for part in response.iter_bytes():
-        if time.monotonic() > deadline:
-            raise ValueError('count_timeout')
-        raw.extend(part)
-        if len(raw) > MAX_COUNT_RESPONSE:
-            raise ValueError('count_response_too_large')
+def _send_count(payload, *, count_id, account, project, api_key, transport=None):
+    deadline = time.monotonic() + REQUEST_DEADLINE_SECONDS
+    headers = {'Authorization': 'Bearer ' + api_key, 'Content-Type': 'application/json',
+               'OpenAI-Organization': account, 'OpenAI-Project': project, 'X-Client-Request-Id': count_id}
+    try:
+        _, raw = send_once(payload, headers, endpoint=COUNT_ENDPOINT, deadline=deadline,
+                           transport=transport, max_bytes=MAX_COUNT_RESPONSE)
+    except ModelError:
+        raise ValueError('count_http_error') from None
     data = json.loads(raw, object_pairs_hook=_unique_pairs,
                       parse_constant=lambda _: (_ for _ in ()).throw(ValueError('invalid_number')))
     if (type(data) is not dict or set(data) != {'object', 'input_tokens'}
             or data['object'] != 'response.input_tokens' or type(data['input_tokens']) is not int
             or not 0 <= data['input_tokens'] <= INPUT_WINDOW):
         raise ValueError('count_response_invalid')
+    if time.monotonic() >= deadline:
+        raise ValueError('count_timeout')
     return data['input_tokens']
 
 
@@ -539,14 +557,8 @@ def _post_count(payload, *, count_id, account, project, api_key, transport):
     """Bounded fake HTTP/parser logic; it cannot fall through to live transport."""
     if type(transport) is not httpx.MockTransport:
         raise ModelError('count_not_enabled')
-    deadline = time.monotonic() + 30
-    with httpx.Client(transport=transport, timeout=httpx.Timeout(10), trust_env=False,
-                      follow_redirects=False) as client:
-        with client.stream('POST', COUNT_ENDPOINT, content=payload,
-                headers={'Authorization': 'Bearer ' + api_key, 'Content-Type': 'application/json',
-                         'OpenAI-Organization': account, 'OpenAI-Project': project,
-                         'X-Client-Request-Id': count_id}) as response:
-            return _read_count_response(response, deadline=deadline)
+    return _send_count(payload, count_id=count_id, account=account, project=project, api_key=api_key,
+                       transport=transport)
 
 
 def run_fake_count(factory, root, *, count_id, job_id, experiment_id, tenant_id, account, project,

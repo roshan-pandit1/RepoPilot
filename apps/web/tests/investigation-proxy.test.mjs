@@ -192,6 +192,24 @@ test("report proxy forwards only validated paths and preserves authentication an
   assert.equal(bad.status, 422); assert.equal(calls.length, 1);
 });
 
+test("a zero-byte POST stream is an ordinary report submission with test controls disabled", async () => {
+  const calls = [];
+  const fetch = async (url, options) => { calls.push(options); return Response.json({ status: "held" }, { status: 202 }); };
+  const helper = load("lib/investigation-proxy.ts", { "server-only": {} }, fetch);
+  const route = load("app/api/investigations/[repository]/jobs/[job]/report/route.ts",
+    { "@/lib/investigation-proxy": helper, "@/lib/server-api": { controlledReportEnabled: () => false } }, fetch);
+  const context = { params: Promise.resolve({ repository: "902", job: "00000000-0000-4000-8000-000000000000" }) };
+  for (const body of [new Uint8Array(0), new Uint8Array([1])]) {
+    const req = new Request("http://web", { method: "POST", body,
+      headers: { origin: "http://web", cookie: "rp_csrf=check" } });
+    assert.ok(req.body);
+    assert.equal((await route.POST(req, context)).status, body.length ? 404 : 202);
+  }
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].body, undefined);
+  assert.equal(calls[0].headers["x-csrf-token"], "check");
+});
+
 test("controlled report proxy is test gated, bounded and validates the confirmation shape", async () => {
   const calls = [];
   const fetch = async (url, options) => { calls.push({ url, options }); return Response.json({ status: "queued" }, { status: 202 }); };

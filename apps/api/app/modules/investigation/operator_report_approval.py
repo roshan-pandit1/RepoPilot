@@ -1,16 +1,14 @@
-"""Preparation-only identity binding for a future local synthetic report run.
+"""Job/principal binding helpers for operator-approved synthetic reports.
 
-There is deliberately no API route, worker selection or real-network transport in
-this module. The caller must obtain job and principal values from authenticated,
-tenant-scoped application state; these helpers do not authenticate a caller.
-The local operator must approve a prepared ledger entry separately.
+The authenticated application supplies the ownership fields. Only the separate
+operator ledger action can authorize a prepared request.
 """
 from hashlib import sha256
 from hmac import compare_digest
 import re
 from uuid import UUID
 
-from app.modules.patches.inference_ledger import LedgerError, PilotLedger, canonical_identity
+from app.modules.patches.inference_ledger import BOUND_VERSIONS, REASONING_VERSION, LedgerError, PilotLedger, canonical_identity
 
 _SESSION = re.compile(r"[0-9a-f]{64}\Z")
 _VERSION = "pilot-report-operator-identity-v2"
@@ -32,7 +30,7 @@ def _job_id(value: str) -> bool:
 
 
 def bind_operator_identity(identity: dict, *, report_job_id: str, user_id: int,
-                           session_hash: str) -> dict:
+                           session_hash: str, reasoning_cdhash: str = "", rehearsal: bool = False) -> dict:
     """Bind a reviewed synthetic request to the authenticated job owner.
 
     The resulting non-secret identity never includes a raw session hash. Its
@@ -44,9 +42,11 @@ def bind_operator_identity(identity: dict, *, report_job_id: str, user_id: int,
     canonical_identity(identity)
     if not _job_id(report_job_id) or type(user_id) is not int or not 0 < user_id < 2**63:
         raise LedgerError("binding_invalid")
-    bound = {**identity, "version": _VERSION, "report_job_id": report_job_id,
+    bound = {**identity, "version": REASONING_VERSION if reasoning_cdhash else _VERSION, "report_job_id": report_job_id,
              "report_user_id": user_id, "session_binding_sha256": _session_binding(session_hash),
-             "approval_purpose": _PURPOSE}
+             "approval_purpose": "operator-local-reasoning-only" if reasoning_cdhash else _PURPOSE}
+    if reasoning_cdhash:
+        bound.update(supervisor_cdhash=reasoning_cdhash, response_kind="controlled" if rehearsal else "ollama")
     canonical_identity(bound)
     return bound
 
@@ -54,7 +54,7 @@ def bind_operator_identity(identity: dict, *, report_job_id: str, user_id: int,
 def require_binding(identity: dict, *, tenant_id: int, report_job_id: str, user_id: int,
                     session_hash: str) -> None:
     """Reject a changed user, tenant, session or report job before ledger use."""
-    if not isinstance(identity, dict) or identity.get("version") != _VERSION:
+    if not isinstance(identity, dict) or identity.get("version") not in BOUND_VERSIONS:
         raise LedgerError("binding_invalid")
     canonical_identity(identity)
     if (type(tenant_id) is not int or identity["tenant_id"] != tenant_id
@@ -95,7 +95,7 @@ def require_current_report_job(db, ledger: PilotLedger, identity: dict, principa
     dispatch mechanism. It does not lock rows, check GitHub access, authenticate
     the daemon or prevent a revocation after return. A future worker must repeat
     those checks with the established fencing and locking contract before sending
-    and before publication. Operator-bound real transport remains disabled.
+    and before publication. This diagnostic never releases a report.
     """
     from app.domain.models import (AuthSession, Installation, InstallationGuard,
         InvestigationControlledReportApproval, InvestigationEvidenceManifest,

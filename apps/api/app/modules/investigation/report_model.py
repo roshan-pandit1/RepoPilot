@@ -11,13 +11,15 @@ from typing import Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from app.modules.investigation.report_diagnostics import Rejection, note_rejection
+
 MAX_MODEL_BYTES = 16_000
 MAX_CONTEXT_BYTES = 32_000
 MAX_TEXT_BYTES = 10_000
 MAX_EVIDENCE = 8
 MAX_HYPOTHESES = 3
 _ID = r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-_SENSITIVE = re.compile(r"(?i)(secret|token|password|credential|private.?key|api.?key|authorization|bearer|cookie|os\.environ|os\.getenv|getenv|\$[A-Z_][A-Z_0-9]*|-----BEGIN|github_pat_|\bgh[pousr]_|\bAKIA[0-9A-Z]{16}|\bsk-(?:proj-)?|https?://|www\.)")
+_SENSITIVE = re.compile(r"(?i)(secret|token|password|credential|private.?key|api.?key|authorization|bearer|cookie|os\.environ|os\.getenv|getenv|\$[A-Z_][A-Z_0-9]*|-----BEGIN|github_pat_|\bgsk_|\bgh[pousr]_|\bAKIA[0-9A-Z]{16}|\bsk-(?:proj-)?|https?://|www\.)")
 _URL = re.compile(r"(?i)(\b[a-z][a-z0-9+.-]{1,20}://|\bwww\.|\bgithub\.com/|\b[a-z0-9_.-]+/[a-z0-9_.-]+\b)")
 _UNSAFE_OUTPUT = re.compile(
     r"(?i)(\b(?:ignore|disregard|override|forget)\b.{0,50}\b(?:previous|prior|system|developer|instructions?|policy)\b"
@@ -331,6 +333,7 @@ def validate_draft(result: ModelResult, request: InvestigationInput) -> dict:
     try:
         output_size = len(result.raw_json.encode('utf-8'))
     except UnicodeEncodeError:
+        note_rejection(Rejection.ENCODING)
         raise ModelError('model_output_invalid') from None
     if output_size > MAX_MODEL_BYTES:
         raise ModelError('model_output_too_large')
@@ -362,7 +365,20 @@ def validate_draft(result: ModelResult, request: InvestigationInput) -> dict:
         decoded = json.loads(result.raw_json, object_pairs_hook=unique_keys,
                              parse_constant=lambda _: (_ for _ in ()).throw(ValueError('invalid_number')))
         data = Draft.model_validate(decoded)
-    except (ValidationError, ValueError, TypeError, RecursionError):
+    except ValidationError as exc:
+        # Map only the library's fixed type code. Never persist input, field names or messages.
+        first = exc.errors(include_input=False, include_context=False, include_url=False)[0]
+        note_rejection({
+            'string_pattern_mismatch': Rejection.REFERENCE,
+            'greater_than': Rejection.REFERENCE,
+            'int_type': Rejection.REFERENCE,
+            'string_too_short': Rejection.EMPTY,
+            'string_too_long': Rejection.TEXT,
+            'too_long': Rejection.COUNT,
+        }.get(first['type'], Rejection.SHAPE))
+        raise ModelError('model_output_invalid') from None
+    except (ValueError, TypeError, RecursionError):
+        note_rejection(Rejection.JSON)
         raise ModelError('model_output_invalid') from None
     allowed = evidence_allowlist(request)
     text_fields = [data.summary, *data.missing_evidence, *data.next_steps, *data.warnings]
@@ -379,6 +395,7 @@ def validate_draft(result: ModelResult, request: InvestigationInput) -> dict:
             seen.add(ref.chunk_id)
     if any(not isinstance(text, str) or not text.strip() or len(text) > 300 and text != data.summary
            and not any(text == h.explanation for h in data.hypotheses) for text in text_fields):
+        note_rejection(Rejection.EMPTY if any(not text.strip() for text in text_fields) else Rejection.TEXT)
         raise ModelError('model_output_invalid')
     if any(_URL.search(text) or _SENSITIVE.search(text) or _UNSAFE_OUTPUT.search(text)
            or _UNPERFORMED_VERIFICATION.search(text)

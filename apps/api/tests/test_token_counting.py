@@ -107,7 +107,8 @@ def preflight(factory, item, **overrides):
 def test_count_projection_preserves_context_and_schema(scenario):
     generation = scenario["payload"]
     count = count_projection(generation)
-    assert set(count) == {"model", "instructions", "input", "text", "truncation"}
+    assert set(count) == {"model", "instructions", "input", "text", "reasoning", "truncation"}
+    assert count["reasoning"] == {"effort": "low"}
     assert (
         count["input"] == generation["input"]
         and count["instructions"] == generation["instructions"]

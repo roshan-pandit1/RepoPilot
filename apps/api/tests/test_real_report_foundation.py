@@ -13,7 +13,7 @@ from app.core.config import get_settings
 from app.domain.models import (Installation, InvestigationExperiment, InvestigationJob, InvestigationProviderSelection,
     InvestigationRealReport, InvestigationReport, InvestigationReportJob, InvestigationUsageReservation, Tenant, now)
 from app.modules.investigation.openai_provider import OpenAIInvestigationModel, _valid_usage, strict_schema
-from app.modules.investigation.report_model import ModelError, model_request
+from app.modules.investigation.report_model import Draft, ModelError, model_request
 from app.modules.investigation.reporting_config import real_executor_enabled, real_provider_enabled
 from app.modules.investigation.report_worker import process_report
 from app.modules.investigation.usage_ledger import INPUT_WINDOW, MODEL, finish, mark_sent, reserve, upper_cost
@@ -24,14 +24,14 @@ from test_investigation_reports import report_url, request_report, setup_parent
 from test_report_model import package
 
 
-def add_experiment(factory, task, *, mode='simulated', budget=10_000_000, concurrent=1, request_limit=1):
+def add_experiment(factory, task, *, mode='simulated', budget=10_000_000, concurrent=1, request_limit=1, output_limit=2048, input_limit=INPUT_WINDOW):
     experiment_id = str(uuid4())
     with factory.begin() as db:
         job = db.get(InvestigationReportJob, task)
         db.add(InvestigationExperiment(id=experiment_id, tenant_id=job.tenant_id, enabled=True,
             mode=mode, provider='openai', model=MODEL, budget_microusd=budget,
-            investigation_budget_microusd=6_000_000, max_input_tokens=INPUT_WINDOW,
-            max_output_tokens=2048, max_concurrent=concurrent, max_requests=request_limit,
+            investigation_budget_microusd=6_000_000, max_input_tokens=input_limit,
+            max_output_tokens=output_limit, max_concurrent=concurrent, max_requests=request_limit,
             pricing_checked_at=now(), expires_at=now() + timedelta(hours=1)))
         db.flush()
         db.add(InvestigationProviderSelection(job_id=job.id, repository_id=job.repository_id,
@@ -95,6 +95,11 @@ def test_unbudgeted_adapter_cannot_call_network(factory):
 
 def test_strict_schema_requires_all_fields_and_forbids_extra():
     schema = strict_schema()
+    original = Draft.model_json_schema()
+    assert set(schema['properties']) == set(original['properties'])
+    for name, definition in original['$defs'].items():
+        assert set(schema['$defs'][name]['properties']) == set(definition['properties'])
+    assert schema['$defs']['HypothesisDraft']['properties']['title'] == {'type': 'string'}
     for obj in [schema, *schema['$defs'].values()]:
         if obj.get('type') == 'object':
             assert obj['additionalProperties'] is False
@@ -144,13 +149,40 @@ def test_simulated_report_accounted_and_grounded(client, factory, github_auth, m
     assert result.status_code == 200
     payload = result.json()['report']
     assert payload['provider'] == 'openai' and payload['model'] == MODEL
+    assert payload['managed_execution_mode'] == 'simulated'
+    assert 'No model inference' in payload['disclaimer']
+    assert client.get(report_url(parent)).json()['report'] == payload
     assert payload['hypotheses'][0]['evidence'][0]['chunk_id'] == chunk
     assert payload['cost_microusd'] is None and payload['input_tokens'] == 1200
+    # A historical report can survive without usable execution accounting.
+    with factory.begin() as db:
+        db.delete(db.scalar(select(InvestigationUsageReservation).where(InvestigationUsageReservation.job_id == task)))
+    legacy = client.get(report_url(parent)).json()['report']
+    assert legacy['managed_execution_mode'] == 'unknown' and 'unverified' in legacy['disclaimer']
+    assert legacy['hypotheses'] == payload['hypotheses']
     github_auth.include_repository = False
     assert client.get(report_url(parent)).status_code == 404
     github_auth.include_repository = True
     client.cookies.clear()
     assert client.get(report_url(parent)).status_code == 401
+
+
+def test_report_usage_above_durable_input_bound_is_rejected_and_reserved(client, factory, github_auth, monkeypatch):
+    parent, snapshot, chunk = setup_parent(client, factory, github_auth, monkeypatch)
+    task = request_report(client, parent)
+    add_experiment(factory, task, input_limit=4096, output_limit=1024)
+    result = response(json.dumps(draft(chunk, snapshot)))
+    body = result.json()
+    body['usage']['input_tokens'] = 4097
+    result = httpx.Response(200, json=body)
+    model = OpenAIInvestigationModel('test-key', transport=httpx.MockTransport(lambda _: result))
+    process_report(task, factory, github_auth, model)
+    with factory() as db:
+        usage = db.scalar(select(InvestigationUsageReservation))
+        job = db.get(InvestigationReportJob, task)
+        assert usage.max_input_tokens == 4096 and usage.state == 'uncertain'
+        assert job.status == 'failed' and job.error_code == 'model_billing_unknown'
+        assert db.scalar(select(InvestigationRealReport)) is None
 
 
 def test_postgres_actual_mode_rejects_unapproved_injected_transport(client, factory, github_auth, monkeypatch):
@@ -182,7 +214,7 @@ def test_postgres_actual_mode_rejects_unapproved_injected_transport(client, fact
 @pytest.mark.parametrize('case', ['malformed', 'foreign', 'timeout', 'missing_usage', 'malicious', 'commit',
                                    'unexpected_model', 'unexpected_tier', 'refusal', 'incomplete', 'usage_exceeded',
                                    'connection_failure', 'duplicate_envelope', 'unexpected_cache',
-                                   'missing_tier', 'unexpected_cache_usage'])
+                                   'missing_tier', 'unexpected_cache_usage', 'error_and_completed'])
 def test_bad_response_or_unknown_billing_never_publishes_or_retries(
         case, client, factory, github_auth, monkeypatch):
     parent, snapshot, chunk = setup_parent(client, factory, github_auth, monkeypatch)
@@ -204,6 +236,10 @@ def test_bad_response_or_unknown_billing_never_publishes_or_retries(
         if case == 'commit':
             output['hypotheses'][0]['evidence'][0]['commit_sha'] = 'b' * 40
         content = '{' if case == 'malformed' else json.dumps(output)
+        if case == 'error_and_completed':
+            envelope = response(content).json()
+            envelope['error'] = {'code': 'server_error', 'message': 'controlled failure'}
+            return httpx.Response(200, json=envelope)
         if case == 'unexpected_model':
             value = {'model': 'another-model', 'status': 'completed',
                      'usage': {'input_tokens': 1200, 'output_tokens': 250}, 'output': []}
@@ -232,7 +268,7 @@ def test_bad_response_or_unknown_billing_never_publishes_or_retries(
         assert job.status == 'failed' and job.attempts == 1
         assert usage.state == ('uncertain' if case in ('timeout', 'missing_usage', 'unexpected_model',
             'unexpected_tier', 'usage_exceeded', 'connection_failure', 'duplicate_envelope',
-            'unexpected_cache', 'missing_tier', 'unexpected_cache_usage') else 'known')
+            'unexpected_cache', 'missing_tier', 'unexpected_cache_usage', 'error_and_completed') else 'known')
         if case in ('refusal', 'incomplete'):
             assert job.error_code == ('model_refused' if case == 'refusal' else 'model_incomplete')
         assert db.scalar(select(InvestigationRealReport)) is None
@@ -575,3 +611,35 @@ def test_postgres_concurrent_reservation_cannot_overspend(limit, client, factory
     with factory() as db:
         rows = db.scalars(select(InvestigationUsageReservation)).all()
         assert len(rows) == 1 and rows[0].reserved_microusd <= budget
+
+
+def test_response_validation_cannot_publish_after_deadline(client, factory, github_auth, monkeypatch):
+    from app.modules.investigation import openai_provider
+
+    parent, snapshot, chunk = setup_parent(client, factory, github_auth, monkeypatch)
+    task = request_report(client, parent)
+    add_experiment(factory, task)
+    calls = []
+
+    def handle(request):
+        calls.append(request.url.path)
+        return response(json.dumps(draft(chunk, snapshot)))
+
+    validate = openai_provider.validate_draft
+
+    def slow_validation(*args):
+        result = validate(*args)
+        # Advance only the provider clock, after the known usage was reconciled.
+        from types import SimpleNamespace
+        monkeypatch.setattr(openai_provider, 'time', SimpleNamespace(monotonic=lambda: float('inf')))
+        return result
+
+    monkeypatch.setattr(openai_provider, 'validate_draft', slow_validation)
+    model = OpenAIInvestigationModel('test-key', transport=httpx.MockTransport(handle))
+    process_report(task, factory, github_auth, model)
+    process_report(task, factory, github_auth, model)
+    assert calls == ['/v1/responses']
+    with factory() as db:
+        assert db.get(InvestigationReportJob, task).status == 'failed'
+        assert db.scalar(select(InvestigationUsageReservation)).state == 'known'
+        assert db.scalar(select(InvestigationRealReport)) is None

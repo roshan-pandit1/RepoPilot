@@ -498,6 +498,7 @@ test("local reports require bounded context metadata and display omissions", asy
   assert.equal(legacyController.state.report.report.provider, "ollama"); legacyController.dispose();
 
   const controlled = structuredClone(local);
+  controlled.report.model = "qwen2.5-coder:1.5b";
   controlled.report.context_metadata.execution_mode = "controlled";
   controlled.report.disclaimer = "Controlled synthetic test response; no model inference was performed.";
   const controlledController = new InvestigationController(repository, backend({ reportValue: controlled }).fetch, new FakeClock());
@@ -654,19 +655,34 @@ test("views escape untrusted issue and source text and show mock limitations", (
   assert.equal(safeCitation({ ...item, url: "javascript:alert(1)" }, repository), null);
 });
 
-test("real-provider reports retain grounding and are labeled for human review", async () => {
+for (const [provider, model] of [["openai", "gpt-5.6-terra"], ["groq", "openai/gpt-oss-120b"]])
+test(`${provider} reports retain grounding and are labeled for human review`, async () => {
   const real = structuredClone(report);
-  real.report.provider = "openai";
-  real.report.model = "gpt-5.6-terra";
+  real.report.provider = provider;
+  real.report.managed_execution_mode = "actual";
+  real.report.model = model;
   real.report.disclaimer = "Model-generated possibilities require human review; they are not verified diagnoses.";
   const api = backend({ reportValue: real });
   const c = new InvestigationController(repository, api.fetch, new FakeClock());
   await c.loadIssue("5"); await c.openJob(jobId);
-  assert.equal(c.state.report.report.provider, "openai");
+  assert.equal(c.state.report.report.provider, provider);
   const html = render(views.InvestigationReport, { envelope: c.state.report, repository });
   assert.match(html, /MODEL-GENERATED REPORT — HUMAN REVIEW REQUIRED/);
   assert.doesNotMatch(html, /MOCK REPORT — DEMONSTRATION ONLY/);
   c.dispose();
+  for (const mode of ["simulated", "unknown", undefined, "invalid"]) {
+    const fixture = structuredClone(real);
+    fixture.report.managed_execution_mode = mode;
+    const reader = new InvestigationController(repository, backend({ reportValue: fixture }).fetch, new FakeClock());
+    await reader.loadIssue("5"); await reader.openJob(jobId);
+    if (mode === "invalid") assert.match(reader.state.error, /Invalid report execution mode/);
+    else {
+      const html = render(views.InvestigationReport, { envelope: reader.state.report, repository });
+      assert.match(html, mode === "simulated" ? /CONTROLLED MANAGED-PROVIDER RESPONSE/ : /EXECUTION MODE UNVERIFIED/);
+      assert.doesNotMatch(html, /MODEL-GENERATED REPORT/);
+    }
+    reader.dispose();
+  }
   const mismatch = structuredClone(real); mismatch.report.model = "deterministic-v1";
   const other = new InvestigationController(repository, backend({ reportValue: mismatch }).fetch, new FakeClock());
   await other.loadIssue("5"); await other.openJob(jobId);

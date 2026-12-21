@@ -8,6 +8,7 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.schema import CreateSchema, DropSchema
 
 
@@ -19,6 +20,14 @@ def _exercise(url, env, *, fresh):
                               capture_output=True, text=True, check=True)
 
     if not fresh:
+        if env.get('ALEMBIC_VERSION_TABLE_SCHEMA'):
+            from app.evaluation.execution_schema import require_execution_schema
+            from app.modules.investigation.report_model import ModelError
+            alembic('upgrade', '0013')
+            probe = create_engine(url, hide_parameters=True)
+            with probe.connect() as db, pytest.raises(ModelError, match='approval_invalid'):
+                require_execution_schema(db, probe.url.database)
+            probe.dispose()
         alembic('upgrade', '0026')
         engine = create_engine(url, hide_parameters=True)
         with engine.begin() as db:
@@ -36,11 +45,35 @@ def _exercise(url, env, *, fresh):
             ):
                 db.execute(text(statement))
         engine.dispose()
+        alembic('upgrade', '0027')
+        engine = create_engine(url, hide_parameters=True)
+        with engine.begin() as db:
+            db.execute(text("INSERT INTO investigation_reports (id,report_job_id,investigation_id,snapshot_id,"
+                            "repository_id,tenant_id,commit_sha,provider,model,payload,input_truncated,created_at) "
+                            "VALUES ('report','report-job','inv','snap',20,1,:sha,'ollama','qwen2.5-coder:7b',"
+                            "'{}',false,'2026-01-01')"), {"sha": "a" * 40})
+        engine.dispose()
+        alembic('upgrade', '0028')
+        if env.get('ALEMBIC_VERSION_TABLE_SCHEMA'):
+            probe = create_engine(url, hide_parameters=True)
+            with probe.connect() as db, pytest.raises(ModelError, match='approval_invalid'):
+                require_execution_schema(db, probe.url.database)
+            probe.dispose()
     alembic('upgrade', 'head')
     engine = create_engine(url, hide_parameters=True)
     with engine.begin() as db:
-        assert db.execute(text('SELECT version_num FROM alembic_version')).scalar_one() == '0027'
+        assert db.execute(text('SELECT version_num FROM alembic_version')).scalar_one() == '0029'
+        if engine.dialect.name == 'postgresql':
+            from app.evaluation.execution_schema import require_execution_schema
+            require_execution_schema(db, engine.url.database)
         if not fresh:
+            select_model = text("SELECT model FROM investigation_reports WHERE id='report'")
+            assert db.execute(select_model).scalar_one() == 'qwen2.5-coder:7b'
+            update = text("UPDATE investigation_reports SET model=:model WHERE id='report'")
+            db.execute(update, {"model": "qwen2.5-coder:1.5b"})
+            assert db.execute(select_model).scalar_one() == 'qwen2.5-coder:1.5b'
+            with pytest.raises(IntegrityError), db.begin_nested():
+                db.execute(update, {"model": "unknown"})
             row = db.execute(text("SELECT status,attempts,controlled_selection FROM investigation_report_jobs WHERE id='report-job'")).one()
             assert tuple(row) == ('queued', 0, False)
             outbox = db.execute(text("SELECT status,attempts FROM investigation_report_outbox WHERE job_id='report-job'")).one()

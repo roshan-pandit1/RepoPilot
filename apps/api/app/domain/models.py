@@ -742,7 +742,7 @@ class InvestigationReport(Base):
         UniqueConstraint("investigation_id", name="uq_report_investigation"),
         UniqueConstraint("report_job_id", name="uq_report_job"),
         CheckConstraint("(provider = 'mock' AND model = 'deterministic-v1') OR "
-                        "(provider = 'ollama' AND model = 'qwen2.5-coder:7b')",
+                        "(provider = 'ollama' AND model IN ('qwen2.5-coder:7b', 'qwen2.5-coder:1.5b'))",
                         name="ck_report_mock_provider"),
         CheckConstraint("(input_tokens IS NULL OR input_tokens >= 0) AND (output_tokens IS NULL OR output_tokens >= 0) AND (cost_microusd IS NULL OR cost_microusd >= 0)", name="ck_report_usage"),
     )
@@ -767,8 +767,11 @@ class InvestigationExperiment(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     __table_args__ = (
         UniqueConstraint("id", "tenant_id", name="uq_experiment_tenant"),
-        CheckConstraint("mode IN ('actual', 'simulated') AND provider = 'openai' AND "
-            "budget_microusd > 0 AND investigation_budget_microusd > 0 AND max_input_tokens > 0 AND "
+        CheckConstraint("mode IN ('actual', 'simulated') AND "
+            "((provider = 'openai' AND budget_microusd > 0 AND investigation_budget_microusd > 0) OR "
+            "(provider = 'groq' AND model = 'openai/gpt-oss-120b' AND budget_microusd = 0 AND "
+            "investigation_budget_microusd = 0 AND max_concurrent = 1 AND max_requests = 1 AND "
+            "max_input_tokens = 4096 AND max_output_tokens = 1024)) AND max_input_tokens > 0 AND "
             "max_output_tokens > 0 AND max_concurrent > 0 AND max_requests > 0", name="ck_experiment_limits"),
     )
 
@@ -821,7 +824,10 @@ class InvestigationUsageReservation(Base):
             ["investigation_provider_selections.job_id", "investigation_provider_selections.experiment_id",
              "investigation_provider_selections.tenant_id"], name="fk_usage_selection"),
         CheckConstraint("state IN ('reserved', 'sent', 'known', 'uncertain') AND "
-            "mode IN ('actual', 'simulated') AND reserved_microusd > 0 AND max_input_tokens > 0 AND max_output_tokens > 0 AND input_rate_tenths > 0 AND output_rate_tenths > 0 AND "
+            "mode IN ('actual', 'simulated') AND max_input_tokens > 0 AND max_output_tokens > 0 AND "
+            "((model <> 'openai/gpt-oss-120b' AND reserved_microusd > 0 AND input_rate_tenths > 0 AND output_rate_tenths > 0) OR "
+            "(model = 'openai/gpt-oss-120b' AND pricing_policy = 'groq-free-only-v1' AND reserved_microusd = 0 AND "
+            "max_input_tokens = 4096 AND max_output_tokens = 1024 AND input_rate_tenths = 0 AND output_rate_tenths = 0)) AND "
             "(accounted_microusd IS NULL OR accounted_microusd >= 0) AND "
             "(input_tokens IS NULL OR input_tokens >= 0) AND (output_tokens IS NULL OR output_tokens >= 0) AND "
             "((state = 'known' AND accounted_microusd IS NOT NULL AND accounted_microusd <= reserved_microusd "
@@ -854,7 +860,8 @@ class InvestigationExecutorApproval(Base):
         ForeignKeyConstraint(["job_id", "experiment_id", "tenant_id"],
             ["investigation_provider_selections.job_id", "investigation_provider_selections.experiment_id",
              "investigation_provider_selections.tenant_id"], name="fk_executor_approval_selection"),
-        CheckConstraint("state IN ('ready', 'consumed') AND mode IN ('simulated', 'actual') AND provider = 'openai' AND "
+        CheckConstraint("state IN ('ready', 'consumed') AND mode IN ('simulated', 'actual') AND "
+            "(provider = 'openai' OR (provider = 'groq' AND model = 'openai/gpt-oss-120b')) AND "
             "((state = 'ready' AND consumed_at IS NULL) OR (state = 'consumed' AND consumed_at IS NOT NULL))",
             name="ck_executor_approval_state"),
     )
@@ -998,7 +1005,10 @@ class InvestigationRealReport(Base):
         ForeignKeyConstraint(["report_job_id", "investigation_id", "snapshot_id", "repository_id", "tenant_id"],
             ["investigation_report_jobs.id", "investigation_report_jobs.investigation_id", "investigation_report_jobs.snapshot_id", "investigation_report_jobs.repository_id", "investigation_report_jobs.tenant_id"], name="fk_real_report_job_full_owner"),
         ForeignKeyConstraint(["report_job_id"], ["investigation_provider_selections.job_id"], name="fk_real_report_selection"),
-        CheckConstraint("provider = 'openai' AND model = 'gpt-5.6-terra'", name="ck_real_report_provider"),
+        CheckConstraint("(provider = 'openai' AND model = 'gpt-5.6-terra') OR "
+                        "(provider = 'groq' AND model = 'openai/gpt-oss-120b' AND cost_microusd IS NOT NULL "
+                        "AND cost_microusd = 0 AND input_tokens IS NOT NULL AND input_tokens BETWEEN 1 AND 4096 "
+                        "AND output_tokens IS NOT NULL AND output_tokens BETWEEN 1 AND 1024)", name="ck_real_report_provider"),
     )
 
 
