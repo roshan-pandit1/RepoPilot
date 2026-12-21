@@ -31,7 +31,7 @@ jobs:
         working-directory: apps/api
       - run: uv run --locked ruff check .
         working-directory: apps/api
-      - run: uv run --locked alembic upgrade head && uv run --locked alembic check && uv run --locked alembic downgrade base && uv run --locked alembic upgrade head
+      - run: uv run --locked alembic upgrade 0023 && uv run --locked alembic downgrade base && uv run --locked alembic upgrade head && uv run --locked alembic check
         working-directory: apps/api
       - run: uv run --locked pytest -q
         working-directory: apps/api
