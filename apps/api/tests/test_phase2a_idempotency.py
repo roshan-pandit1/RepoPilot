@@ -26,6 +26,8 @@ def test_conflicting_payload_is_rejected_without_new_job(client, factory, github
 
 
 def test_different_keys_alias_active_job_and_remain_replayable(client, factory, github_auth):
+    if factory.kw['bind'].dialect.name != 'postgresql':
+        pytest.skip('PostgreSQL required')
     setup_issue(client, github_auth, factory)
     keys = [str(uuid4()), str(uuid4())]
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -140,6 +142,8 @@ def test_same_key_is_independent_for_separate_authorized_tenants(client, factory
 
 @pytest.mark.parametrize('same_key', [True, False])
 def test_concurrent_separate_sessions_are_serialized(client, factory, github_auth, same_key):
+    if factory.kw['bind'].dialect.name != 'postgresql':
+        pytest.skip('PostgreSQL required')
     from threading import Barrier
     from fastapi.testclient import TestClient
     from app.main import app

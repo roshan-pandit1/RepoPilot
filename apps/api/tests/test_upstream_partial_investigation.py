@@ -133,6 +133,8 @@ def test_changed_upstream_issue_cannot_publish_evidence(client, factory, github_
 
 
 def test_upstream_request_identity_replays_after_completion_and_conflicts_across_operations(client, factory, github_auth):
+    if factory.kw['bind'].dialect.name != 'postgresql':
+        pytest.skip('PostgreSQL required')
     from uuid import uuid4
     from app.domain.models import InvestigationOutbox, InvestigationRequest
     from sqlalchemy import func

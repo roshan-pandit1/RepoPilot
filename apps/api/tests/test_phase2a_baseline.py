@@ -1,4 +1,5 @@
 """Baseline observations for the legacy investigation submission route."""
+import pytest
 from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 
@@ -23,6 +24,8 @@ def test_legacy_immediate_retry_reuses_active_job(client, factory, github_auth):
 
 
 def test_legacy_concurrent_retry_reuses_active_job(client, factory, github_auth):
+    if factory.kw['bind'].dialect.name != 'postgresql':
+        pytest.skip('PostgreSQL required')
     setup_issue(client, github_auth, factory)
     headers = {**csrf(client), 'Idempotency-Key': str(uuid4())}
     with ThreadPoolExecutor(max_workers=2) as pool:

@@ -36,6 +36,10 @@ jobs:
         working-directory: apps/api
       - run: uv run --locked pytest -q
         working-directory: apps/api
+      - run: uv run --locked pytest -q tests/test_phase2a_baseline.py tests/test_phase2a_idempotency.py tests/test_upstream_partial_investigation.py
+        working-directory: apps/api
+        env:
+          TEST_DATABASE_URL: postgresql+psycopg://test:test@localhost:5432/repopilot_test
   frontend:
     runs-on: ubuntu-latest
     steps:
